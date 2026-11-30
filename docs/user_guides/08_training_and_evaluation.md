@@ -129,9 +129,10 @@ supplied — both force a per-batch device sync):
 ## Callbacks
 
 **Iteration callback** — called after each batch with a single `IterContext`
-argument (fields, in order: the `EpochContext` fields `epoch_idx`, `step`,
+argument (fields, in order: `epoch_idx`, `step`,
 `params`, `opt_state`, `structure`, `config`, `rng_key`, `metrics`,
-`algorithm`, `epoch_key`, then `batch_idx`, `state`, `batch_key`, `batch`;
+`algorithm`, `epoch_key`, `batch_idx`, `state`, `batch_key`, `batch`,
+`hopfield_ema_state`;
 new fields are appended). `metrics` holds this batch's float
 metrics; `state` is the batch's `GraphState` (settled under PC, the
 feedforward pass under backprop); `batch` is the converted batch dict and
@@ -150,7 +151,7 @@ result = train(..., iter_callback=my_iter_callback)
 
 **Epoch callback** — called after each epoch with a single `EpochContext`
 argument (fields: `epoch_idx`, `step`, `params`, `opt_state`, `structure`,
-`config`, `rng_key`, `metrics`, `algorithm`, `epoch_key`; new fields are
+`config`, `rng_key`, `metrics`, `algorithm`, `epoch_key`, `hopfield_ema_state`; new fields are
 appended; `epoch_key` is `fold_in(rng_key, epoch_idx)`, the key the epoch's
 batch keys derive from):
 
@@ -164,6 +165,12 @@ def my_epoch_callback(ctx: EpochContext):
 
 result = train(..., epoch_callback=my_epoch_callback)
 ```
+
+With Hopfield EMA enabled, both callbacks provide the committed bank and counters
+in `ctx.hopfield_ema_state`, paired with `ctx.params` and `ctx.opt_state`. The
+iteration callback's `ctx.state` contains the bank snapshot used for that batch's
+inference. Retaining the EMA state is safe because the step does not donate it.
+The field is `None` in ordinary training. [Adaptive Hopfield memory](../hopfield/step3.md)
 
 Contract guarantees:
 
