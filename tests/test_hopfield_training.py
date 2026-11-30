@@ -12,9 +12,14 @@ from fabricpc.core.initializers import NormalInitializer
 from fabricpc.core.topology import Edge
 from fabricpc.graph_assembly import TaskMap, graph
 from fabricpc.graph_initialization import initialize_graph_state, initialize_params
-from fabricpc.hopfield import prepare_hopfield_bank
+from fabricpc.hopfield import (
+    HopfieldEMAConfig,
+    initialize_hopfield_ema,
+    prepare_hopfield_bank,
+    update_hopfield_ema,
+)
 from fabricpc.nodes import HopfieldLinear, Linear
-from fabricpc.training import evaluate, make_train_step, train
+from fabricpc.training import AdaptiveTrainResult, evaluate, make_train_step, train
 
 
 @pytest.fixture
@@ -189,3 +194,124 @@ def test_evaluate_uses_fixed_bank_with_free_targets(
     np.testing.assert_allclose(
         measured["output_latent"], jnp.concatenate(expected).mean(), atol=1e-6
     )
+
+
+def test_adaptive_train_reads_one_snapshot_and_commits_once_per_batch(
+    structure, rng_key, batches, banks, mesh
+):
+    params = initialize_params(structure, rng_key)
+    optimizer = optax.adamw(learning_rate=0.01, weight_decay=0.2)
+    policy = HopfieldEMAConfig("hidden", alpha=0.25)
+    initial = initialize_hopfield_ema(
+        banks[0]["hopfield_memory"], active_mask=[True, False, True]
+    )
+    batches_seen = []
+    epoch_banks = []
+
+    def on_batch(ctx):
+        saved_params = jax.tree_util.tree_map(jnp.copy, ctx.params)
+        batches_seen.append((ctx.state, ctx.hopfield_ema_state, saved_params))
+
+    result = train(
+        params,
+        structure,
+        ListLoader(batches),
+        optimizer,
+        {"num_epochs": 1},
+        rng_key,
+        mesh=mesh,
+        verbose=False,
+        hopfield_ema=policy,
+        hopfield_ema_state=initial,
+        iter_callback=on_batch,
+        epoch_callback=lambda ctx: epoch_banks.append(ctx.hopfield_ema_state),
+    )
+
+    # Reproduce the order with the ordinary fixed-bank step. The buffers
+    # returned by each episode still hold that episode's original snapshot.
+    step = make_train_step(structure, optimizer, mesh=mesh)
+    opt_state = optimizer.init(params)
+    epoch_key = jax.random.fold_in(rng_key, 0)
+    bank = initial
+    for batch_idx, (batch, event) in enumerate(zip(batches, batches_seen, strict=True)):
+        episode, committed_bank, committed_params = event
+        snapshot = bank.node_buffers()
+        assert_bank_equal(episode.nodes["hidden"].buffers, snapshot, mesh)
+        np.testing.assert_array_equal(episode.nodes["output"].z_latent, batch["y"])
+        params, opt_state, _, fixed_episode = step(
+            params,
+            opt_state,
+            batch,
+            jax.random.fold_in(epoch_key, batch_idx),
+            node_buffers={"hidden": snapshot},
+        )
+        np.testing.assert_allclose(
+            episode.nodes["hidden"].z_latent,
+            fixed_episode.nodes["hidden"].z_latent,
+            atol=1e-7,
+        )
+        bank = update_hopfield_ema(
+            bank, fixed_episode.nodes["hidden"].z_latent, alpha=policy.alpha
+        )
+        for actual, expected in zip(committed_bank, bank, strict=True):
+            np.testing.assert_allclose(actual, expected, atol=1e-7)
+        assert max_param_diff(committed_params, params) < 1e-7
+
+    assert isinstance(result, AdaptiveTrainResult)
+    assert max_param_diff(result.params, params) < 1e-7
+    final = result.hopfield_ema_state
+    (epoch_bank,) = epoch_banks
+    for actual, expected in zip(epoch_bank, final, strict=True):
+        np.testing.assert_array_equal(actual, expected)
+    for actual, expected in zip(final, bank, strict=True):
+        np.testing.assert_allclose(actual, expected, atol=1e-7)
+        if mesh is not None:
+            assert actual.sharding.is_fully_replicated
+    assert int(final.version) == len(batches)
+    assert int(final.observation_counts.sum()) == sum(len(b["x"]) for b in batches)
+    assert int(final.update_counts[1]) == 0
+    assert int(initial.version) == 0
+    np.testing.assert_array_equal(initial.memory, banks[0]["hopfield_memory"])
+    first_snapshot, second_snapshot = (
+        np.asarray(episode.nodes["hidden"].buffers["hopfield_memory"])
+        for episode, _, _ in batches_seen
+    )
+    active = np.asarray(initial.active_mask)
+    assert not np.allclose(first_snapshot[active], second_snapshot[active])
+
+
+def test_adaptive_train_rejects_ambiguous_or_invalid_state(structure, rng_key, batches):
+    policy = HopfieldEMAConfig("hidden", 0.25)
+    bank = initialize_hopfield_ema(jnp.ones((2, 2)))
+    args = (
+        initialize_params(structure, rng_key),
+        structure,
+        ListLoader(batches),
+        optax.adamw(0.01),
+        {"num_epochs": 1},
+        rng_key,
+    )
+    with pytest.raises(ValueError, match="must be supplied together"):
+        train(*args, hopfield_ema=policy, verbose=False)
+    with pytest.raises(ValueError, match="through hopfield_ema_state only"):
+        train(
+            *args,
+            hopfield_ema=policy,
+            hopfield_ema_state=bank,
+            node_buffers={"hidden": bank.node_buffers()},
+            verbose=False,
+        )
+    with pytest.raises(ValueError, match="bank width"):
+        train(
+            *args,
+            hopfield_ema=policy,
+            hopfield_ema_state=initialize_hopfield_ema(jnp.ones((2, 1))),
+            verbose=False,
+        )
+    with pytest.raises(ValueError, match="update_counts"):
+        train(
+            *args,
+            hopfield_ema=policy,
+            hopfield_ema_state=bank._replace(update_counts=jnp.asarray([-1, 0])),
+            verbose=False,
+        )
