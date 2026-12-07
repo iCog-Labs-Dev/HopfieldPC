@@ -1,4 +1,4 @@
-"""Explicit local EMA updates for fixed-capacity Hopfield prototypes."""
+"""Local batch-boundary updates for fixed-capacity Hopfield prototypes."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ._validation import prepare_hopfield_bank, prepare_inputs
+from ._validation import prepare_hopfield_bank, prepare_inputs, working_dtype
 
 
 def _validate_alpha(alpha: float) -> None:
@@ -24,6 +24,16 @@ def _validate_alpha(alpha: float) -> None:
         raise ValueError("alpha must be a finite real number in (0, 1].")
 
 
+def _validate_gamma(gamma: float) -> None:
+    if (
+        isinstance(gamma, bool)
+        or not isinstance(gamma, numbers.Real)
+        or not math.isfinite(gamma)
+        or not 0 <= gamma < 1
+    ):
+        raise ValueError("gamma must be a finite real number in [0, 1).")
+
+
 @dataclass(frozen=True)
 class HopfieldEMAConfig:
     """Adapt one named hidden node after each predictive-coding training batch."""
@@ -33,6 +43,17 @@ class HopfieldEMAConfig:
 
     def __post_init__(self) -> None:
         _validate_alpha(self.alpha)
+
+
+@dataclass(frozen=True)
+class HopfieldMomentumConfig:
+    """Adapt one named hidden node with per-prototype velocity."""
+
+    node_name: str
+    gamma: float
+
+    def __post_init__(self) -> None:
+        _validate_gamma(self.gamma)
 
 
 class HopfieldEMAState(NamedTuple):
@@ -56,25 +77,59 @@ class HopfieldEMAState(NamedTuple):
         }
 
 
+class HopfieldMomentumState(NamedTuple):
+    """Checkpointable bank, counters, and velocity outside model parameters.
+
+    Velocity is stored in the Hopfield working dtype, which is at least float32.
+    The counters have the same meaning as in :class:`HopfieldEMAState`.
+    """
+
+    memory: jax.Array
+    active_mask: jax.Array
+    version: jax.Array
+    observation_counts: jax.Array
+    update_counts: jax.Array
+    velocity: jax.Array
+
+    def node_buffers(self) -> dict[str, jax.Array]:
+        """Expose the prototypes and mask for inference."""
+        return {
+            "hopfield_memory": self.memory,
+            "hopfield_active_mask": self.active_mask,
+        }
+
+
+def _initial_bank_fields(memory, active_mask):
+    bank = prepare_hopfield_bank(memory, active_mask=active_mask)
+    memory = bank["hopfield_memory"]
+    counts = jnp.zeros((memory.shape[0],), dtype=jnp.int32)
+    return (
+        memory,
+        bank["hopfield_active_mask"],
+        jnp.zeros((), jnp.int32),
+        counts,
+        counts,
+    )
+
+
 def initialize_hopfield_ema(
     memory: jax.Array, *, active_mask: jax.Array | None = None
 ) -> HopfieldEMAState:
     """Validate the supplied prototypes on the host and start the counters."""
-    bank = prepare_hopfield_bank(memory, active_mask=active_mask)
-    memory = bank["hopfield_memory"]
-    return HopfieldEMAState(
-        memory=memory,
-        active_mask=bank["hopfield_active_mask"],
-        version=jnp.zeros((), dtype=jnp.int32),
-        observation_counts=jnp.zeros((memory.shape[0],), dtype=jnp.int32),
-        update_counts=jnp.zeros((memory.shape[0],), dtype=jnp.int32),
-    )
+    return HopfieldEMAState(*_initial_bank_fields(memory, active_mask))
 
 
-def _validate_ema_state(state: HopfieldEMAState) -> None:
-    """Check a concrete starting or restored state at the training boundary."""
-    if not isinstance(state, HopfieldEMAState) or state.active_mask is None:
-        raise ValueError("hopfield_ema_state must contain a bank and an active mask.")
+def initialize_hopfield_momentum(
+    memory: jax.Array, *, active_mask: jax.Array | None = None
+) -> HopfieldMomentumState:
+    """Validate the initial prototypes and initialize one zero velocity per row."""
+    fields = _initial_bank_fields(memory, active_mask)
+    memory = fields[0]
+    velocity = jnp.zeros_like(memory, dtype=working_dtype(memory.dtype))
+    return HopfieldMomentumState(*fields, velocity=velocity)
+
+
+def _validate_bank_fields(state: HopfieldEMAState | HopfieldMomentumState) -> None:
     prepare_hopfield_bank(state.memory, active_mask=state.active_mask)
     capacity = state.memory.shape[0]
     for name, shape in (
@@ -87,6 +142,33 @@ def _validate_ema_state(state: HopfieldEMAState) -> None:
             raise ValueError(f"{name} must be int32 with shape {shape}.")
         if np.any(counter < 0):
             raise ValueError(f"{name} must be nonnegative.")
+
+
+def _validate_ema_state(state: HopfieldEMAState) -> None:
+    """Check a concrete starting or restored EMA state."""
+    if not isinstance(state, HopfieldEMAState) or state.active_mask is None:
+        raise ValueError("hopfield_ema_state must contain a bank and an active mask.")
+    _validate_bank_fields(state)
+
+
+def _validate_momentum_state(state: HopfieldMomentumState) -> None:
+    """Check a concrete starting or restored momentum state."""
+    if not isinstance(state, HopfieldMomentumState) or state.active_mask is None:
+        raise ValueError(
+            "hopfield_momentum_state must contain a bank and an active mask."
+        )
+    _validate_bank_fields(state)
+    velocity = np.asarray(state.velocity)
+    _validate_velocity_metadata(
+        velocity, state.memory.shape, working_dtype(state.memory.dtype)
+    )
+    if not np.isfinite(velocity[np.asarray(state.active_mask)]).all():
+        raise ValueError("Active momentum velocity values must be finite.")
+
+
+def _validate_velocity_metadata(velocity, shape, dtype) -> None:
+    if velocity.shape != shape or velocity.dtype != dtype:
+        raise ValueError(f"velocity must have shape {shape} and dtype {dtype}.")
 
 
 def _nearest_active_prototypes(
@@ -118,6 +200,43 @@ def _nearest_active_prototypes(
     )
 
 
+def _prototype_batch(observations, memory, active_mask):
+    """Return working prototypes, mask, assigned means and counts."""
+    observations = jax.lax.stop_gradient(jnp.asarray(observations))
+    queries, prototypes, mask = prepare_inputs(observations, memory, active_mask)
+    valid = jnp.all(jnp.isfinite(queries), axis=1)
+    queries = jnp.where(valid[:, None], queries, 0)
+
+    nearest = _nearest_active_prototypes(queries, prototypes, mask)
+    assigned = (nearest[:, None] == jnp.arange(memory.shape[0])) & valid[:, None]
+    assigned = assigned & mask[None, :]
+    counts = jnp.sum(assigned, axis=0, dtype=jnp.int32)
+
+    # Divide before the reduction to limit overflow in the batch mean.
+    # Reducing the batch axis also combines observations across data shards.
+    weights = assigned.astype(queries.dtype) / jnp.maximum(counts, 1).astype(
+        queries.dtype
+    )
+    means = jnp.sum(weights[:, :, None] * queries[:, None, :], axis=0)
+    return prototypes, mask, means, counts
+
+
+def _commit_proposal(state, counts, finite):
+    """Commit the entire update and its counters in a single decision."""
+    supported = counts > 0
+    counter_limit = jnp.iinfo(jnp.int32).max
+    can_count = (
+        (state.version < counter_limit)
+        & jnp.all(counts <= counter_limit - state.observation_counts)
+        & jnp.all(~supported | (state.update_counts < counter_limit))
+    )
+    commit = jnp.any(supported) & finite & can_count
+    version = state.version + commit.astype(jnp.int32)
+    observation_counts = state.observation_counts + jnp.where(commit, counts, 0)
+    update_counts = state.update_counts + (commit & supported).astype(jnp.int32)
+    return commit, version, observation_counts, update_counts
+
+
 def update_hopfield_ema(
     state: HopfieldEMAState, observations: jax.Array, *, alpha: float
 ) -> HopfieldEMAState:
@@ -132,37 +251,65 @@ def update_hopfield_ema(
     """
     _validate_alpha(alpha)
     memory = jax.lax.stop_gradient(state.memory)
-    observations = jax.lax.stop_gradient(jnp.asarray(observations))
-    queries, prototypes, mask = prepare_inputs(observations, memory, state.active_mask)
-    valid = jnp.all(jnp.isfinite(queries), axis=1)
-    queries = jnp.where(valid[:, None], queries, 0)
-
-    nearest = _nearest_active_prototypes(queries, prototypes, mask)
-    assigned = (nearest[:, None] == jnp.arange(memory.shape[0])) & valid[:, None]
-    assigned = assigned & mask[None, :]
-    counts = jnp.sum(assigned, axis=0, dtype=jnp.int32)
-    supported = counts > 0
-
-    # Divide before the reduction to limit overflow in the batch mean.
-    # Reducing the batch axis also combines observations across data shards.
-    weights = assigned.astype(queries.dtype) / jnp.maximum(counts, 1).astype(
-        queries.dtype
+    prototypes, mask, means, counts = _prototype_batch(
+        observations, memory, state.active_mask
     )
-    means = jnp.sum(weights[:, :, None] * queries[:, None, :], axis=0)
     moved = ((1 - alpha) * prototypes + alpha * means).astype(memory.dtype)
-    proposed = jnp.where(supported[:, None], moved, memory)
+    proposed = jnp.where((counts > 0)[:, None], moved, memory)
     finite = jnp.all(jnp.where(mask[:, None], jnp.isfinite(proposed), True))
-    counter_limit = jnp.iinfo(jnp.int32).max
-    can_count = (
-        (state.version < counter_limit)
-        & jnp.all(counts <= counter_limit - state.observation_counts)
-        & jnp.all(~supported | (state.update_counts < counter_limit))
+    commit, version, observation_counts, update_counts = _commit_proposal(
+        state, counts, finite
     )
-    commit = jnp.any(supported) & finite & can_count
     return HopfieldEMAState(
         memory=jnp.where(commit, proposed, memory),
         active_mask=state.active_mask,
-        version=state.version + commit.astype(jnp.int32),
-        observation_counts=state.observation_counts + jnp.where(commit, counts, 0),
-        update_counts=state.update_counts + (commit & supported).astype(jnp.int32),
+        version=version,
+        observation_counts=observation_counts,
+        update_counts=update_counts,
+    )
+
+
+def update_hopfield_momentum(
+    state: HopfieldMomentumState, observations: jax.Array, *, gamma: float
+) -> HopfieldMomentumState:
+    """Move supported prototypes using smoothed displacements to batch means.
+
+    The assignment, observation and commit rules match `update_hopfield_ema`.
+    Prototype and velocity rows advance together. Keep `gamma` static under JIT.
+    """
+    _validate_gamma(gamma)
+    memory = jax.lax.stop_gradient(state.memory)
+    velocity = jax.lax.stop_gradient(jnp.asarray(state.velocity))
+    prototypes, mask, means, counts = _prototype_batch(
+        observations, memory, state.active_mask
+    )
+    _validate_velocity_metadata(velocity, memory.shape, prototypes.dtype)
+    supported = (counts > 0)[:, None]
+    carry = gamma * jnp.where(supported, velocity, 0)
+    displacement = means - prototypes
+    next_velocity = carry + (1 - gamma) * displacement
+    # The displacement can overflow even when the smoothed velocity fits.
+    half_displacement = 0.5 * means - 0.5 * prototypes
+    half_velocity = 0.5 * carry + (1 - gamma) * half_displacement
+    next_velocity = jnp.where(jnp.isinf(displacement), 2 * half_velocity, next_velocity)
+    moved = means if gamma == 0 else prototypes + next_velocity
+    proposed = jnp.where(supported, moved.astype(memory.dtype), memory)
+    proposed_velocity = jnp.where(supported, next_velocity, velocity)
+    finite = jnp.all(
+        jnp.where(
+            mask[:, None],
+            jnp.isfinite(proposed) & jnp.isfinite(proposed_velocity),
+            True,
+        )
+    )
+    commit, version, observation_counts, update_counts = _commit_proposal(
+        state, counts, finite
+    )
+    return HopfieldMomentumState(
+        memory=jnp.where(commit, proposed, memory),
+        active_mask=state.active_mask,
+        version=version,
+        observation_counts=observation_counts,
+        update_counts=update_counts,
+        velocity=jnp.where(commit, proposed_velocity, velocity),
     )
