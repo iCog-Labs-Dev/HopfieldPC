@@ -15,6 +15,7 @@ from fabricpc.training.regime_probe import RegimeProbe, read_regime_csv
 from fabricpc.training.trainer import (
     AdaptiveTrainResult,
     EpochContext,
+    HybridTrainResult,
     IterContext,
     KalmanTrainResult,
     MomentumTrainResult,
@@ -45,6 +46,7 @@ __all__ = [
     "AdaptiveTrainResult",
     "MomentumTrainResult",
     "KalmanTrainResult",
+    "HybridTrainResult",
     "EpochContext",
     "IterContext",
     "EvalMetric",

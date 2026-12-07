@@ -16,19 +16,23 @@ from fabricpc.graph_assembly import TaskMap, graph
 from fabricpc.graph_initialization import initialize_graph_state, initialize_params
 from fabricpc.hopfield import (
     HopfieldEMAConfig,
+    HopfieldHybridConfig,
     HopfieldKalmanConfig,
     HopfieldMomentumConfig,
     initialize_hopfield_ema,
+    initialize_hopfield_hybrid,
     initialize_hopfield_kalman,
     initialize_hopfield_momentum,
     prepare_hopfield_bank,
     update_hopfield_ema,
+    update_hopfield_hybrid,
     update_hopfield_kalman,
     update_hopfield_momentum,
 )
 from fabricpc.nodes import HopfieldLinear, Linear
 from fabricpc.training import (
     AdaptiveTrainResult,
+    HybridTrainResult,
     KalmanTrainResult,
     MomentumTrainResult,
     evaluate,
@@ -211,7 +215,7 @@ def test_evaluate_uses_fixed_bank_with_free_targets(
     )
 
 
-@pytest.mark.parametrize("method", ["ema", "momentum", "kalman"])
+@pytest.mark.parametrize("method", ["ema", "momentum", "kalman", "hybrid"])
 def test_adaptive_train_reads_one_snapshot_and_commits_once_per_batch(
     structure, rng_key, batches, banks, mesh, method
 ):
@@ -227,7 +231,7 @@ def test_adaptive_train_reads_one_snapshot_and_commits_once_per_batch(
         initialize = initialize_hopfield_momentum
         update_bank = partial(update_hopfield_momentum, gamma=policy.gamma)
         result_type = MomentumTrainResult
-    else:
+    elif method == "kalman":
         policy = HopfieldKalmanConfig("hidden", process_noise=0.25, noise_floor=0.1)
         initialize = initialize_hopfield_kalman
         update_bank = partial(
@@ -236,9 +240,21 @@ def test_adaptive_train_reads_one_snapshot_and_commits_once_per_batch(
             noise_floor=policy.noise_floor,
         )
         result_type = KalmanTrainResult
-    # A single active Kalman slot forces both data shards to contribute to
-    # the same mean and variance. The reference below runs on the full host batch.
-    active_mask = [True, False, method != "kalman"]
+    else:
+        policy = HopfieldHybridConfig(
+            "hidden", gamma=0.5, process_noise=0.25, noise_floor=0.1
+        )
+        initialize = initialize_hopfield_hybrid
+        update_bank = partial(
+            update_hopfield_hybrid,
+            gamma=policy.gamma,
+            process_noise=policy.process_noise,
+            noise_floor=policy.noise_floor,
+        )
+        result_type = HybridTrainResult
+    # A single active slot forces both shards to contribute to the same mean
+    # and variance. The reference below runs on the full host batch.
+    active_mask = [True, False, method in ("ema", "momentum")]
     initial = initialize(banks[0]["hopfield_memory"], active_mask=active_mask)
     policy_arg = f"hopfield_{method}"
     state_arg = f"{policy_arg}_state"
@@ -286,10 +302,15 @@ def test_adaptive_train_reads_one_snapshot_and_commits_once_per_batch(
             fixed_episode.nodes["hidden"].z_latent,
             atol=1e-7,
         )
-        bank = update_bank(bank, jax.device_get(fixed_episode.nodes["hidden"].z_latent))
-        for actual, expected in zip(committed_bank, bank, strict=True):
+        expected_bank = update_bank(
+            jax.device_get(bank), jax.device_get(fixed_episode.nodes["hidden"].z_latent)
+        )
+        for actual, expected in zip(committed_bank, expected_bank, strict=True):
             np.testing.assert_allclose(actual, expected, atol=1e-7)
         assert max_param_diff(committed_params, params) < 1e-7
+        # Check the next inference snapshot exactly against the committed
+        # state. A separately compiled reference can round a blend differently.
+        bank = committed_bank
 
     assert isinstance(result, result_type)
     assert max_param_diff(result.params, params) < 1e-7
@@ -297,7 +318,7 @@ def test_adaptive_train_reads_one_snapshot_and_commits_once_per_batch(
     (epoch_bank,) = epoch_banks
     for actual, expected in zip(epoch_bank, final, strict=True):
         np.testing.assert_array_equal(actual, expected)
-    for actual, expected in zip(final, bank, strict=True):
+    for actual, expected in zip(final, expected_bank, strict=True):
         np.testing.assert_allclose(actual, expected, atol=1e-7)
         if mesh is not None:
             assert actual.sharding.is_fully_replicated
@@ -312,6 +333,45 @@ def test_adaptive_train_reads_one_snapshot_and_commits_once_per_batch(
     )
     active = np.asarray(initial.active_mask)
     assert not np.allclose(first_snapshot[active], second_snapshot[active])
+
+
+def test_train_validates_both_parts_of_restored_hybrid_state(
+    structure, rng_key, batches
+):
+    policy = HopfieldHybridConfig(
+        "hidden", gamma=0.5, process_noise=0.25, noise_floor=0.1
+    )
+    bank = initialize_hopfield_hybrid(jnp.ones((2, 2)))
+    args = (
+        initialize_params(structure, rng_key),
+        structure,
+        ListLoader(batches),
+        optax.adamw(0.01),
+        {"num_epochs": 1},
+        rng_key,
+    )
+    with pytest.raises(ValueError, match="must be supplied together"):
+        train(*args, hopfield_hybrid=policy)
+    with pytest.raises(ValueError, match="Choose one Hopfield adaptation policy"):
+        train(
+            *args,
+            hopfield_kalman=HopfieldKalmanConfig(
+                "hidden", process_noise=0.25, noise_floor=0.1
+            ),
+            hopfield_kalman_state=initialize_hopfield_kalman(bank.memory),
+            hopfield_hybrid=policy,
+            hopfield_hybrid_state=bank,
+        )
+    for field, invalid in (
+        ("velocity", jnp.full((2, 2), np.nan)),
+        ("uncertainty", jnp.asarray([1.0, -1.0])),
+    ):
+        with pytest.raises(ValueError, match=field):
+            train(
+                *args,
+                hopfield_hybrid=policy,
+                hopfield_hybrid_state=bank._replace(**{field: invalid}),
+            )
 
 
 def test_train_rejects_invalid_restored_kalman_uncertainty(structure, rng_key, batches):

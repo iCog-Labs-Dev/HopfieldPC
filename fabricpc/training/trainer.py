@@ -74,14 +74,18 @@ from fabricpc.graph_initialization.state_initializer import (
 from fabricpc.hopfield.adaptation import (
     HopfieldEMAConfig,
     HopfieldEMAState,
+    HopfieldHybridConfig,
+    HopfieldHybridState,
     HopfieldKalmanConfig,
     HopfieldKalmanState,
     HopfieldMomentumConfig,
     HopfieldMomentumState,
     _validate_ema_state,
+    _validate_hybrid_state,
     _validate_kalman_state,
     _validate_momentum_state,
     update_hopfield_ema,
+    update_hopfield_hybrid,
     update_hopfield_kalman,
     update_hopfield_momentum,
 )
@@ -150,6 +154,17 @@ class KalmanTrainResult(NamedTuple):
     hopfield_kalman_state: HopfieldKalmanState
 
 
+class HybridTrainResult(NamedTuple):
+    """Training result with the bank, velocities, and uncertainties for resume."""
+
+    params: GraphParams
+    opt_state: optax.OptState
+    step: int
+    iter_results: list
+    epoch_results: list
+    hopfield_hybrid_state: HopfieldHybridState
+
+
 class EpochContext(NamedTuple):
     """Context passed to ``epoch_callback`` at the end of each epoch.
 
@@ -180,6 +195,7 @@ class EpochContext(NamedTuple):
     hopfield_ema_state: HopfieldEMAState | None = None
     hopfield_momentum_state: HopfieldMomentumState | None = None
     hopfield_kalman_state: HopfieldKalmanState | None = None
+    hopfield_hybrid_state: HopfieldHybridState | None = None
 
 
 class IterContext(NamedTuple):
@@ -226,6 +242,7 @@ class IterContext(NamedTuple):
     hopfield_ema_state: HopfieldEMAState | None = None
     hopfield_momentum_state: HopfieldMomentumState | None = None
     hopfield_kalman_state: HopfieldKalmanState | None = None
+    hopfield_hybrid_state: HopfieldHybridState | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -382,8 +399,10 @@ def _validate_hopfield_adaptation(
         label, validate_state = "EMA", _validate_ema_state
     elif isinstance(config, HopfieldMomentumConfig):
         label, validate_state = "momentum", _validate_momentum_state
-    else:
+    elif isinstance(config, HopfieldKalmanConfig):
         label, validate_state = "Kalman-inspired adaptation", _validate_kalman_state
+    else:
+        label, validate_state = "hybrid adaptation", _validate_hybrid_state
     if algorithm != "pc":
         raise ValueError(f"Hopfield {label} requires algorithm='pc'.")
 
@@ -583,10 +602,18 @@ def _make_step(
                 next_bank = update_hopfield_momentum(
                     bank_state, latents, gamma=bank_policy.gamma
                 )
-            else:
+            elif isinstance(bank_policy, HopfieldKalmanConfig):
                 next_bank = update_hopfield_kalman(
                     bank_state,
                     latents,
+                    process_noise=bank_policy.process_noise,
+                    noise_floor=bank_policy.noise_floor,
+                )
+            else:
+                next_bank = update_hopfield_hybrid(
+                    bank_state,
+                    latents,
+                    gamma=bank_policy.gamma,
                     process_noise=bank_policy.process_noise,
                     noise_floor=bank_policy.noise_floor,
                 )
@@ -666,7 +693,15 @@ def train(
     hopfield_momentum_state: HopfieldMomentumState | None = None,
     hopfield_kalman: HopfieldKalmanConfig | None = None,
     hopfield_kalman_state: HopfieldKalmanState | None = None,
-) -> TrainResult | AdaptiveTrainResult | MomentumTrainResult | KalmanTrainResult:
+    hopfield_hybrid: HopfieldHybridConfig | None = None,
+    hopfield_hybrid_state: HopfieldHybridState | None = None,
+) -> (
+    TrainResult
+    | AdaptiveTrainResult
+    | MomentumTrainResult
+    | KalmanTrainResult
+    | HybridTrainResult
+):
     """Train a FabricPC graph with PC or backprop.
 
     Args:
@@ -722,6 +757,10 @@ def train(
             to estimate observation noise.
         hopfield_kalman_state: The starting or restored bank, uncertainties,
             and counters for the Kalman-inspired policy.
+        hopfield_hybrid: Opt-in Kalman–momentum policy for an unclamped
+            HopfieldLinear hidden node.
+        hopfield_hybrid_state: The starting or restored bank, velocities,
+            uncertainties, and counters for the hybrid policy.
 
     Returns:
         :class:`TrainResult` — pass ``result.opt_state`` and
@@ -731,6 +770,8 @@ def train(
         :class:`MomentumTrainResult` carries ``hopfield_momentum_state``.
         With Kalman-inspired adaptation enabled, a :class:`KalmanTrainResult`
         carries ``hopfield_kalman_state``.
+        With the hybrid enabled, a :class:`HybridTrainResult` carries
+        ``hopfield_hybrid_state``.
     """
     _validate_config(config)
     _validate_algorithm(algorithm, structure)
@@ -756,6 +797,13 @@ def train(
             HopfieldKalmanConfig,
             "hopfield_kalman",
             KalmanTrainResult,
+        ),
+        (
+            hopfield_hybrid,
+            hopfield_hybrid_state,
+            HopfieldHybridConfig,
+            "hopfield_hybrid",
+            HybridTrainResult,
         ),
     ):
         if (policy is None) != (state is None):
