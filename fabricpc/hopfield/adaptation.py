@@ -74,6 +74,13 @@ def _validate_kalman_scalar(value, name, *, allow_zero, dtype=None) -> None:
             )
 
 
+def _validate_kalman_noise(process_noise, noise_floor, dtype=None) -> None:
+    _validate_kalman_scalar(
+        process_noise, "process_noise", allow_zero=True, dtype=dtype
+    )
+    _validate_kalman_scalar(noise_floor, "noise_floor", allow_zero=False, dtype=dtype)
+
+
 @dataclass(frozen=True)
 class HopfieldKalmanConfig:
     """Adapt one hidden node using a scalar uncertainty and noise floor."""
@@ -83,8 +90,21 @@ class HopfieldKalmanConfig:
     noise_floor: float
 
     def __post_init__(self) -> None:
-        _validate_kalman_scalar(self.process_noise, "process_noise", allow_zero=True)
-        _validate_kalman_scalar(self.noise_floor, "noise_floor", allow_zero=False)
+        _validate_kalman_noise(self.process_noise, self.noise_floor)
+
+
+@dataclass(frozen=True)
+class HopfieldHybridConfig:
+    """Adapt one hidden node using momentum and a scalar Kalman-inspired gain."""
+
+    node_name: str
+    gamma: float
+    process_noise: float
+    noise_floor: float
+
+    def __post_init__(self) -> None:
+        _validate_gamma(self.gamma)
+        _validate_kalman_noise(self.process_noise, self.noise_floor)
 
 
 class HopfieldEMAState(NamedTuple):
@@ -152,6 +172,25 @@ class HopfieldKalmanState(NamedTuple):
         }
 
 
+class HopfieldHybridState(NamedTuple):
+    """Checkpointable bank, counters, per-row velocity, and scalar uncertainty."""
+
+    memory: jax.Array
+    active_mask: jax.Array
+    version: jax.Array
+    observation_counts: jax.Array
+    update_counts: jax.Array
+    velocity: jax.Array
+    uncertainty: jax.Array
+
+    def node_buffers(self) -> dict[str, jax.Array]:
+        """Expose the prototypes and mask for inference."""
+        return {
+            "hopfield_memory": self.memory,
+            "hopfield_active_mask": self.active_mask,
+        }
+
+
 def _initial_bank_fields(memory, active_mask):
     bank = prepare_hopfield_bank(memory, active_mask=active_mask)
     memory = bank["hopfield_memory"]
@@ -190,17 +229,41 @@ def initialize_hopfield_kalman(
 ) -> HopfieldKalmanState:
     """Validate the bank and initialize each prototype's uncertainty to P₀."""
     fields = _initial_bank_fields(memory, active_mask)
-    memory = fields[0]
+    uncertainty = _initial_uncertainty(fields[0], initial_uncertainty)
+    return HopfieldKalmanState(*fields, uncertainty=uncertainty)
+
+
+def _initial_uncertainty(memory, initial_uncertainty):
     dtype = working_dtype(memory.dtype)
     _validate_kalman_scalar(
         initial_uncertainty, "initial_uncertainty", allow_zero=True, dtype=dtype
     )
-    uncertainty = jnp.full((memory.shape[0],), initial_uncertainty, dtype=dtype)
-    return HopfieldKalmanState(*fields, uncertainty=uncertainty)
+    return jnp.full((memory.shape[0],), initial_uncertainty, dtype=dtype)
+
+
+def initialize_hopfield_hybrid(
+    memory: jax.Array,
+    *,
+    initial_uncertainty: float = 1.0,
+    active_mask: jax.Array | None = None,
+) -> HopfieldHybridState:
+    """Initialize a validated bank with zero velocity and the supplied P₀."""
+    fields = _initial_bank_fields(memory, active_mask)
+    memory = fields[0]
+    return HopfieldHybridState(
+        *fields,
+        velocity=jnp.zeros_like(memory, dtype=working_dtype(memory.dtype)),
+        uncertainty=_initial_uncertainty(memory, initial_uncertainty),
+    )
 
 
 def _validate_bank_fields(
-    state: HopfieldEMAState | HopfieldMomentumState | HopfieldKalmanState,
+    state: (
+        HopfieldEMAState
+        | HopfieldMomentumState
+        | HopfieldKalmanState
+        | HopfieldHybridState
+    ),
 ) -> None:
     prepare_hopfield_bank(state.memory, active_mask=state.active_mask)
     capacity = state.memory.shape[0]
@@ -230,6 +293,10 @@ def _validate_momentum_state(state: HopfieldMomentumState) -> None:
             "hopfield_momentum_state must contain a bank and an active mask."
         )
     _validate_bank_fields(state)
+    _validate_stored_velocity(state)
+
+
+def _validate_stored_velocity(state):
     velocity = np.asarray(state.velocity)
     _validate_velocity_metadata(
         velocity, state.memory.shape, working_dtype(state.memory.dtype)
@@ -257,6 +324,21 @@ def _validate_kalman_state(state: HopfieldKalmanState) -> None:
             "hopfield_kalman_state must contain a bank and an active mask."
         )
     _validate_bank_fields(state)
+    _validate_stored_uncertainty(state)
+
+
+def _validate_hybrid_state(state: HopfieldHybridState) -> None:
+    """Check a concrete starting or restored hybrid state."""
+    if not isinstance(state, HopfieldHybridState) or state.active_mask is None:
+        raise ValueError(
+            "hopfield_hybrid_state must contain a bank and an active mask."
+        )
+    _validate_bank_fields(state)
+    _validate_stored_velocity(state)
+    _validate_stored_uncertainty(state)
+
+
+def _validate_stored_uncertainty(state):
     uncertainty = np.asarray(state.uncertainty)
     _validate_uncertainty_metadata(
         uncertainty, state.memory.shape[0], working_dtype(state.memory.dtype)
@@ -364,6 +446,16 @@ def update_hopfield_ema(
     )
 
 
+def _next_velocity(prototypes, means, velocity, supported, gamma):
+    carry = gamma * jnp.where(supported[:, None], velocity, 0)
+    displacement = means - prototypes
+    next_velocity = carry + (1 - gamma) * displacement
+    # The displacement can overflow even when the smoothed velocity fits.
+    half_displacement = 0.5 * means - 0.5 * prototypes
+    half_velocity = 0.5 * carry + (1 - gamma) * half_displacement
+    return jnp.where(jnp.isinf(displacement), 2 * half_velocity, next_velocity)
+
+
 def update_hopfield_momentum(
     state: HopfieldMomentumState, observations: jax.Array, *, gamma: float
 ) -> HopfieldMomentumState:
@@ -379,17 +471,11 @@ def update_hopfield_momentum(
         observations, memory, state.active_mask
     )
     _validate_velocity_metadata(velocity, memory.shape, prototypes.dtype)
-    supported = (counts > 0)[:, None]
-    carry = gamma * jnp.where(supported, velocity, 0)
-    displacement = means - prototypes
-    next_velocity = carry + (1 - gamma) * displacement
-    # The displacement can overflow even when the smoothed velocity fits.
-    half_displacement = 0.5 * means - 0.5 * prototypes
-    half_velocity = 0.5 * carry + (1 - gamma) * half_displacement
-    next_velocity = jnp.where(jnp.isinf(displacement), 2 * half_velocity, next_velocity)
+    supported = counts > 0
+    next_velocity = _next_velocity(prototypes, means, velocity, supported, gamma)
     moved = means if gamma == 0 else prototypes + next_velocity
-    proposed = jnp.where(supported, moved.astype(memory.dtype), memory)
-    proposed_velocity = jnp.where(supported, next_velocity, velocity)
+    proposed = jnp.where(supported[:, None], moved.astype(memory.dtype), memory)
+    proposed_velocity = jnp.where(supported[:, None], next_velocity, velocity)
     finite = jnp.all(
         jnp.where(
             mask[:, None],
@@ -431,6 +517,25 @@ def _assigned_mean_noise(queries, assigned, means, counts, noise_floor):
     return noise_floor + jnp.sum(jnp.square(residual), axis=(0, 2))
 
 
+def _kalman_terms(uncertainty, mask, noise, process_noise, noise_floor):
+    """Return gain, retention, next uncertainty, and validity per row."""
+    valid_noise = jnp.isfinite(noise)
+    valid_prior = jnp.isfinite(uncertainty) & (uncertainty >= 0)
+    prior = jnp.where(mask & valid_prior, uncertainty, 0)
+    safe_noise = jnp.where(valid_noise, noise, noise_floor)
+
+    # Normalize P and R before adding them. P*R/(P+R) is the posterior
+    # uncertainty, evaluated without the overflowing product P*R.
+    scale = jnp.maximum(prior, safe_noise)
+    scaled_prior = prior / scale
+    scaled_noise = safe_noise / scale
+    total = scaled_prior + scaled_noise
+    gain = scaled_prior / total
+    retain = scaled_noise / total
+    next_uncertainty = jnp.minimum(prior, safe_noise) / total + process_noise
+    return gain, retain, next_uncertainty, valid_noise & valid_prior
+
+
 def update_hopfield_kalman(
     state: HopfieldKalmanState,
     observations: jax.Array,
@@ -449,29 +554,14 @@ def update_hopfield_kalman(
     prototypes, mask, means, counts, queries, assigned = _prototype_batch(
         observations, memory, state.active_mask
     )
-    dtype = prototypes.dtype
-    _validate_kalman_scalar(
-        process_noise, "process_noise", allow_zero=True, dtype=dtype
-    )
-    _validate_kalman_scalar(noise_floor, "noise_floor", allow_zero=False, dtype=dtype)
-    _validate_uncertainty_metadata(uncertainty, memory.shape[0], dtype)
+    _validate_kalman_noise(process_noise, noise_floor, prototypes.dtype)
+    _validate_uncertainty_metadata(uncertainty, memory.shape[0], prototypes.dtype)
 
     noise = _assigned_mean_noise(queries, assigned, means, counts, noise_floor)
-    valid_noise = jnp.isfinite(noise)
-    valid_prior = jnp.isfinite(uncertainty) & (uncertainty >= 0)
-    prior = jnp.where(mask & valid_prior, uncertainty, 0)
-    safe_noise = jnp.where(valid_noise, noise, noise_floor)
-
-    # Normalize P and R before adding them. P*R/(P+R) is the posterior
-    # uncertainty, evaluated without the overflowing product P*R.
-    scale = jnp.maximum(prior, safe_noise)
-    scaled_prior = prior / scale
-    scaled_noise = safe_noise / scale
-    total = scaled_prior + scaled_noise
-    gain = scaled_prior / total
-    retain = scaled_noise / total
+    gain, retain, next_uncertainty, valid_statistics = _kalman_terms(
+        uncertainty, mask, noise, process_noise, noise_floor
+    )
     moved = retain[:, None] * prototypes + gain[:, None] * means
-    next_uncertainty = jnp.minimum(prior, safe_noise) / total + process_noise
 
     supported = counts > 0
     proposed = jnp.where(supported[:, None], moved.astype(memory.dtype), memory)
@@ -479,8 +569,7 @@ def update_hopfield_kalman(
     valid = (
         jnp.all(jnp.isfinite(proposed), axis=1)
         & jnp.isfinite(proposed_uncertainty)
-        & valid_noise
-        & valid_prior
+        & valid_statistics
     )
     finite = jnp.all(~mask | valid)
     commit, version, observation_counts, update_counts = _commit_proposal(
@@ -492,5 +581,64 @@ def update_hopfield_kalman(
         version=version,
         observation_counts=observation_counts,
         update_counts=update_counts,
+        uncertainty=jnp.where(commit, proposed_uncertainty, uncertainty),
+    )
+
+
+def update_hopfield_hybrid(
+    state: HopfieldHybridState,
+    observations: jax.Array,
+    *,
+    gamma: float,
+    process_noise: float,
+    noise_floor: float,
+) -> HopfieldHybridState:
+    """Apply the scalar Kalman-inspired gain to the new momentum velocity.
+
+    Assign each observation once. Use the same assigned mean for movement
+    and the noise estimate. Commit prototypes, velocities, uncertainties,
+    and counters together. Keep the three policy scalars static under JIT.
+    """
+    _validate_gamma(gamma)
+    memory = jax.lax.stop_gradient(state.memory)
+    velocity = jax.lax.stop_gradient(jnp.asarray(state.velocity))
+    uncertainty = jax.lax.stop_gradient(jnp.asarray(state.uncertainty))
+    prototypes, mask, means, counts, queries, assigned = _prototype_batch(
+        observations, memory, state.active_mask
+    )
+    dtype = prototypes.dtype
+    _validate_velocity_metadata(velocity, memory.shape, dtype)
+    _validate_uncertainty_metadata(uncertainty, memory.shape[0], dtype)
+    _validate_kalman_noise(process_noise, noise_floor, dtype)
+
+    supported = counts > 0
+    next_velocity = _next_velocity(prototypes, means, velocity, supported, gamma)
+    noise = _assigned_mean_noise(queries, assigned, means, counts, noise_floor)
+    gain, retain, next_uncertainty, valid_statistics = _kalman_terms(
+        uncertainty, mask, noise, process_noise, noise_floor
+    )
+    if gamma == 0:
+        # Use the same convex blend as Kalman-only when velocity has no history.
+        moved = retain[:, None] * prototypes + gain[:, None] * means
+    else:
+        moved = prototypes + gain[:, None] * next_velocity
+    proposed = jnp.where(supported[:, None], moved.astype(memory.dtype), memory)
+    proposed_velocity = jnp.where(supported[:, None], next_velocity, velocity)
+    proposed_uncertainty = jnp.where(supported, next_uncertainty, uncertainty)
+    valid = (
+        jnp.all(jnp.isfinite(proposed) & jnp.isfinite(proposed_velocity), axis=1)
+        & jnp.isfinite(proposed_uncertainty)
+        & valid_statistics
+    )
+    commit, version, observation_counts, update_counts = _commit_proposal(
+        state, counts, jnp.all(~mask | valid)
+    )
+    return HopfieldHybridState(
+        memory=jnp.where(commit, proposed, memory),
+        active_mask=state.active_mask,
+        version=version,
+        observation_counts=observation_counts,
+        update_counts=update_counts,
+        velocity=jnp.where(commit, proposed_velocity, velocity),
         uncertainty=jnp.where(commit, proposed_uncertainty, uncertainty),
     )
