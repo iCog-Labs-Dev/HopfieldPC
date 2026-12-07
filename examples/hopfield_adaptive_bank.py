@@ -1,7 +1,8 @@
 """Train, checkpoint, and resume an adaptive Hopfield bank on CPU.
 
 Run ``python examples/hopfield_adaptive_bank.py`` from the repository root
-for EMA, or pass ``--method momentum`` to verify velocity replay.
+for EMA. Pass ``--method momentum`` to verify velocity replay or
+``--method kalman`` to verify uncertainty replay.
 """
 
 from __future__ import annotations
@@ -19,8 +20,10 @@ from fabricpc import setup_jax
 from fabricpc.graph_initialization import initialize_params
 from fabricpc.hopfield import (
     HopfieldEMAConfig,
+    HopfieldKalmanConfig,
     HopfieldMomentumConfig,
     initialize_hopfield_ema,
+    initialize_hopfield_kalman,
     initialize_hopfield_momentum,
 )
 from fabricpc.training import evaluate, train
@@ -29,16 +32,18 @@ from hopfield_fixed_bank import SETTINGS, assert_same_tree, make_training_object
 POLICIES = {
     "ema": HopfieldEMAConfig(node_name="hidden", alpha=0.25),
     "momentum": HopfieldMomentumConfig(node_name="hidden", gamma=0.5),
+    "kalman": HopfieldKalmanConfig(
+        node_name="hidden", process_noise=0.25, noise_floor=1.0
+    ),
 }
 
 
 def initial_bank(method="ema"):
-    policy = POLICIES[method]
-    initialize = (
-        initialize_hopfield_ema
-        if isinstance(policy, HopfieldEMAConfig)
-        else initialize_hopfield_momentum
-    )
+    initialize = {
+        "ema": initialize_hopfield_ema,
+        "momentum": initialize_hopfield_momentum,
+        "kalman": initialize_hopfield_kalman,
+    }[method]
     return initialize(
         jnp.asarray([[1.0, 0.25], [4.0, -2.0], [-0.5, 0.75]]),
         active_mask=[True, False, True],
@@ -169,7 +174,9 @@ def main():
         print(f"Checkpoint saved to {args.checkpoint_dir.resolve()}")
 
     bank = getattr(result, f"hopfield_{args.method}_state")
-    label = "EMA" if args.method == "ema" else "momentum"
+    label = {"ema": "EMA", "momentum": "momentum", "kalman": "Kalman-inspired"}[
+        args.method
+    ]
     print(f"Restored training and the next {label} update match the uninterrupted run.")
     print(
         f"Bank version {int(bank.version)}, observations per slot {bank.observation_counts.tolist()}"

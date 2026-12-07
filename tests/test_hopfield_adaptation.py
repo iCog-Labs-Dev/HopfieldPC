@@ -1,4 +1,4 @@
-"""Local prototype updates and checkpoint continuation for Hopfield EMA."""
+"""Local EMA prototype updates and adaptive bank checkpoint continuation."""
 
 import math
 import runpy
@@ -125,7 +125,7 @@ def test_ema_rejects_invalid_rate(alpha):
         update_hopfield_ema(state, jnp.ones((1, 1)), alpha=alpha)
 
 
-@pytest.mark.parametrize("method", ["ema", "momentum"])
+@pytest.mark.parametrize("method", ["ema", "momentum", "kalman"])
 def test_adaptive_checkpoint_reproduces_the_next_update(tmp_path, monkeypatch, method):
     script = (
         Path(__file__).resolve().parents[1] / "examples" / "hopfield_adaptive_bank.py"
@@ -144,3 +144,6 @@ def test_adaptive_checkpoint_reproduces_the_next_update(tmp_path, monkeypatch, m
     assert restored["next_epoch"] == 1
     if method == "momentum":
         assert np.any(np.asarray(state.velocity) != 0)
+    if method == "kalman":
+        initial = example["initial_bank"](method)
+        assert np.any(np.asarray(state.uncertainty) != np.asarray(initial.uncertainty))
