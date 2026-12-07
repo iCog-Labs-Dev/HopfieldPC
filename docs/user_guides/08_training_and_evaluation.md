@@ -133,7 +133,7 @@ argument (fields, in order: `epoch_idx`, `step`,
 `params`, `opt_state`, `structure`, `config`, `rng_key`, `metrics`,
 `algorithm`, `epoch_key`, `batch_idx`, `state`, `batch_key`, `batch`,
 `hopfield_ema_state`, `hopfield_momentum_state`, `hopfield_kalman_state`,
-`hopfield_hybrid_state`;
+`hopfield_hybrid_state`, `hopfield_pruning_state`;
 new fields are appended). `metrics` holds this batch's float
 metrics; `state` is the batch's `GraphState` (settled under PC, the
 feedforward pass under backprop); `batch` is the converted batch dict and
@@ -153,7 +153,8 @@ result = train(..., iter_callback=my_iter_callback)
 **Epoch callback** — called after each epoch with a single `EpochContext`
 argument (fields: `epoch_idx`, `step`, `params`, `opt_state`, `structure`,
 `config`, `rng_key`, `metrics`, `algorithm`, `epoch_key`, `hopfield_ema_state`,
-`hopfield_momentum_state`, `hopfield_kalman_state`, `hopfield_hybrid_state`;
+`hopfield_momentum_state`, `hopfield_kalman_state`, `hopfield_hybrid_state`,
+`hopfield_pruning_state`;
 new fields are appended; `epoch_key` is `fold_in(rng_key, epoch_idx)`, the key the
 epoch's batch keys derive from):
 
@@ -176,6 +177,11 @@ for EMA, `ctx.hopfield_momentum_state` for momentum and its velocities,
 The iteration callback's `ctx.state` contains the bank snapshot used for that
 batch's inference. You can retain the committed adaptive state after the callback.
 These fields default to `None`. [EMA](../hopfield/step3.md) · [Momentum](../hopfield/step4.md) · [Kalman-inspired](../hopfield/step5.md) · [Hybrid](../hopfield/step6.md)
+
+With pruning enabled, the epoch callback receives the post-pruning bank and
+`ctx.hopfield_pruning_state`. Save both with the model and optimizer state to
+resume. The iteration callback's pruning state comes from the preceding
+completed decision. [Prototype pruning](../hopfield/step7.md)
 
 Contract guarantees:
 
