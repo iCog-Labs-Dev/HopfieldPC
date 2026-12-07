@@ -125,18 +125,22 @@ def test_ema_rejects_invalid_rate(alpha):
         update_hopfield_ema(state, jnp.ones((1, 1)), alpha=alpha)
 
 
-def test_adaptive_checkpoint_reproduces_the_next_update(tmp_path, monkeypatch):
+@pytest.mark.parametrize("method", ["ema", "momentum"])
+def test_adaptive_checkpoint_reproduces_the_next_update(tmp_path, monkeypatch, method):
     script = (
         Path(__file__).resolve().parents[1] / "examples" / "hopfield_adaptive_bank.py"
     )
     monkeypatch.syspath_prepend(str(script.parent))
     example = runpy.run_path(str(script))
     directory = tmp_path / "adaptive"
-    result, metrics = example["run_example"](directory)
+    result, metrics = example["run_example"](directory, method=method)
+    state_arg = f"hopfield_{method}_state"
     assert math.isfinite(metrics["energy"])
-    assert int(result.hopfield_ema_state.version) == 2
-    restored = example["restore_checkpoint"](directory)
-    state = restored["hopfield_ema_state"]
+    assert int(getattr(result, state_arg).version) == 2
+    restored = example["restore_checkpoint"](directory, method=method)
+    state = restored[state_arg]
     assert int(state.version) == 1
     assert int(state.observation_counts.sum()) == 2
     assert restored["next_epoch"] == 1
+    if method == "momentum":
+        assert np.any(np.asarray(state.velocity) != 0)
