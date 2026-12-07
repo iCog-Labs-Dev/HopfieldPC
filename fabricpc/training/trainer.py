@@ -74,8 +74,16 @@ from fabricpc.graph_initialization.state_initializer import (
 from fabricpc.hopfield.adaptation import (
     HopfieldEMAConfig,
     HopfieldEMAState,
+    HopfieldKalmanConfig,
+    HopfieldKalmanState,
+    HopfieldMomentumConfig,
+    HopfieldMomentumState,
     _validate_ema_state,
+    _validate_kalman_state,
+    _validate_momentum_state,
     update_hopfield_ema,
+    update_hopfield_kalman,
+    update_hopfield_momentum,
 )
 from fabricpc.nodes.hopfield_linear import HopfieldLinear
 from fabricpc.training.metrics import as_eval_metric, default_metrics
@@ -120,6 +128,28 @@ class AdaptiveTrainResult(NamedTuple):
     hopfield_ema_state: HopfieldEMAState
 
 
+class MomentumTrainResult(NamedTuple):
+    """Training result with the committed bank and velocities for resume."""
+
+    params: GraphParams
+    opt_state: optax.OptState
+    step: int
+    iter_results: list
+    epoch_results: list
+    hopfield_momentum_state: HopfieldMomentumState
+
+
+class KalmanTrainResult(NamedTuple):
+    """Training result with the bank and prototype uncertainties for resume."""
+
+    params: GraphParams
+    opt_state: optax.OptState
+    step: int
+    iter_results: list
+    epoch_results: list
+    hopfield_kalman_state: HopfieldKalmanState
+
+
 class EpochContext(NamedTuple):
     """Context passed to ``epoch_callback`` at the end of each epoch.
 
@@ -128,8 +158,8 @@ class EpochContext(NamedTuple):
     training metrics. ``rng_key`` is the base training key and ``epoch_key``
     is ``fold_in(rng_key, epoch_idx)``, the key this epoch's batch keys
     derive from. ``algorithm`` is the ``algorithm`` passed to :func:`train`.
-    ``hopfield_ema_state`` is the committed bank and counters paired with
-    these parameters when EMA is enabled.
+    The selected Hopfield adaptation state holds the committed bank paired
+    with these parameters, when enabled.
 
     Note: the internal training step donates the params/opt_state buffers,
     so ``params``/``opt_state`` are valid during the callback but must be
@@ -148,6 +178,8 @@ class EpochContext(NamedTuple):
     algorithm: Algorithm
     epoch_key: jax.Array
     hopfield_ema_state: HopfieldEMAState | None = None
+    hopfield_momentum_state: HopfieldMomentumState | None = None
+    hopfield_kalman_state: HopfieldKalmanState | None = None
 
 
 class IterContext(NamedTuple):
@@ -165,9 +197,10 @@ class IterContext(NamedTuple):
     key the step used for latent initialization. ``metrics`` holds this
     batch's float metrics.
 
-    ``hopfield_ema_state`` is the committed bank for the next batch, paired
-    with the updated parameters. ``state`` still contains the snapshot that
-    this batch used during inference. The EMA state is safe to retain.
+    The selected Hopfield adaptation state holds the committed bank for the
+    next batch, paired with the updated parameters. ``state``
+    contains the earlier snapshot used during inference. The adaptation state
+    is safe to retain.
 
     Buffer lifetimes: ``params``/``opt_state`` are donated by the next step,
     so copy them if retained past the callback (the ``EpochContext`` caveat).
@@ -191,6 +224,8 @@ class IterContext(NamedTuple):
     batch_key: jax.Array
     batch: Dict[str, jnp.ndarray]
     hopfield_ema_state: HopfieldEMAState | None = None
+    hopfield_momentum_state: HopfieldMomentumState | None = None
+    hopfield_kalman_state: HopfieldKalmanState | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -340,15 +375,17 @@ def _validate_algorithm(algorithm: str, structure: GraphStructure) -> None:
         raise ValueError(f"Unknown algorithm {algorithm!r}; choose from {ALGORITHMS}")
 
 
-def _validate_hopfield_ema(structure, algorithm, config, state, node_buffers):
-    if (config is None) != (state is None):
-        raise ValueError(
-            "hopfield_ema and hopfield_ema_state must be supplied together."
-        )
-    if config is None:
-        return
+def _validate_hopfield_adaptation(
+    structure, algorithm, config, state, node_buffers, state_arg
+):
+    if isinstance(config, HopfieldEMAConfig):
+        label, validate_state = "EMA", _validate_ema_state
+    elif isinstance(config, HopfieldMomentumConfig):
+        label, validate_state = "momentum", _validate_momentum_state
+    else:
+        label, validate_state = "Kalman-inspired adaptation", _validate_kalman_state
     if algorithm != "pc":
-        raise ValueError("Hopfield EMA requires algorithm='pc'.")
+        raise ValueError(f"Hopfield {label} requires algorithm='pc'.")
 
     name = config.node_name
     node = structure.nodes.get(name)
@@ -360,15 +397,15 @@ def _validate_hopfield_ema(structure, algorithm, config, state, node_buffers):
         or name in structure.task_map.values()
     ):
         raise ValueError(
-            f"Hopfield EMA requires an unclamped HopfieldLinear hidden node: {name!r}."
+            f"Hopfield {label} requires an unclamped HopfieldLinear hidden node: {name!r}."
         )
     if node_buffers is not None and name in node_buffers:
-        raise ValueError(
-            f"Supply the bank for {name!r} through hopfield_ema_state only."
-        )
-    _validate_ema_state(state)
+        raise ValueError(f"Supply the bank for {name!r} through {state_arg} only.")
+    validate_state(state)
     if state.memory.shape[1:] != node.node_info.shape:
-        raise ValueError(f"Hopfield EMA bank width must match the latent of {name!r}.")
+        raise ValueError(
+            f"Hopfield {label} bank width must match the latent of {name!r}."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -501,7 +538,7 @@ def _batch_grads(params, batch, structure, rng_key, *, algorithm, node_buffers):
 
 
 def _make_step(
-    structure, optimizer, *, algorithm, with_state, donate, hopfield_ema=None
+    structure, optimizer, *, algorithm, with_state, donate, bank_policy=None
 ):
     """Build the jitted per-batch step.
 
@@ -510,21 +547,17 @@ def _make_step(
     so the callback's :class:`IterContext` can carry it. ``donate=True``
     donates the params/opt_state buffers (``donate_argnums=(0, 1)``) — used
     by the internal loop, where donation removes a full extra
-    params+opt_state copy from peak memory. An EMA policy appends the next
+    params+opt_state copy from peak memory. An adaptation policy appends the next
     bank state to the outputs.
     """
 
-    def step(
-        params, opt_state, batch, rng_key, *, node_buffers=None, hopfield_ema_state=None
-    ):
-        if hopfield_ema is not None:
-            node_name = hopfield_ema.node_name
+    def step(params, opt_state, batch, rng_key, *, node_buffers=None, bank_state=None):
+        if bank_policy is not None:
+            node_name = bank_policy.node_name
             node_buffers = {
                 **(node_buffers or {}),
-                node_name: hopfield_ema_state.node_buffers(),
+                node_name: bank_state.node_buffers(),
             }
-        elif hopfield_ema_state is not None:
-            raise ValueError("An EMA bank requires a configured Hopfield EMA policy.")
         grads, metrics, state = _batch_grads(
             params,
             batch,
@@ -538,14 +571,25 @@ def _make_step(
         result = (params, opt_state, metrics)
         if with_state:
             result += (state,)
-        if hopfield_ema is not None:
+        if bank_policy is not None:
             # Observations come from the inference just completed, before
             # the parameter update. The returned bank is for the next batch.
-            next_bank = update_hopfield_ema(
-                hopfield_ema_state,
-                state.nodes[node_name].z_latent,
-                alpha=hopfield_ema.alpha,
-            )
+            latents = state.nodes[node_name].z_latent
+            if isinstance(bank_policy, HopfieldEMAConfig):
+                next_bank = update_hopfield_ema(
+                    bank_state, latents, alpha=bank_policy.alpha
+                )
+            elif isinstance(bank_policy, HopfieldMomentumConfig):
+                next_bank = update_hopfield_momentum(
+                    bank_state, latents, gamma=bank_policy.gamma
+                )
+            else:
+                next_bank = update_hopfield_kalman(
+                    bank_state,
+                    latents,
+                    process_noise=bank_policy.process_noise,
+                    noise_floor=bank_policy.noise_floor,
+                )
             result += (next_bank,)
         return result
 
@@ -618,7 +662,11 @@ def train(
     node_buffers: Optional[Dict[str, NodeBuffers]] = None,
     hopfield_ema: HopfieldEMAConfig | None = None,
     hopfield_ema_state: HopfieldEMAState | None = None,
-) -> TrainResult | AdaptiveTrainResult:
+    hopfield_momentum: HopfieldMomentumConfig | None = None,
+    hopfield_momentum_state: HopfieldMomentumState | None = None,
+    hopfield_kalman: HopfieldKalmanConfig | None = None,
+    hopfield_kalman_state: HopfieldKalmanState | None = None,
+) -> TrainResult | AdaptiveTrainResult | MomentumTrainResult | KalmanTrainResult:
     """Train a FabricPC graph with PC or backprop.
 
     Args:
@@ -665,18 +713,65 @@ def train(
         hopfield_ema_state: The starting or restored bank and counters for
             the EMA policy. Supply this instead of a ``node_buffers`` entry
             for the adapting node. Other nodes can still use ``node_buffers``.
+        hopfield_momentum: Opt-in momentum policy for an unclamped
+            HopfieldLinear hidden node. Select one adaptation policy per run.
+        hopfield_momentum_state: The starting or restored bank, velocities,
+            and counters for the momentum policy.
+        hopfield_kalman: Opt-in Kalman-inspired policy for an unclamped
+            HopfieldLinear hidden node. Uses the spread of assigned latents
+            to estimate observation noise.
+        hopfield_kalman_state: The starting or restored bank, uncertainties,
+            and counters for the Kalman-inspired policy.
 
     Returns:
         :class:`TrainResult` — pass ``result.opt_state`` and
         ``start_epoch=k`` back in to resume. With EMA enabled, an
         :class:`AdaptiveTrainResult` also carries the bank and counters to
-        pass back as ``hopfield_ema_state``.
+        pass back as ``hopfield_ema_state``. With momentum enabled, a
+        :class:`MomentumTrainResult` carries ``hopfield_momentum_state``.
+        With Kalman-inspired adaptation enabled, a :class:`KalmanTrainResult`
+        carries ``hopfield_kalman_state``.
     """
     _validate_config(config)
     _validate_algorithm(algorithm, structure)
-    _validate_hopfield_ema(
-        structure, algorithm, hopfield_ema, hopfield_ema_state, node_buffers
-    )
+    bank_policy = bank_state = bank_state_arg = bank_result_type = None
+    for policy, state, policy_type, option, result_type in (
+        (
+            hopfield_ema,
+            hopfield_ema_state,
+            HopfieldEMAConfig,
+            "hopfield_ema",
+            AdaptiveTrainResult,
+        ),
+        (
+            hopfield_momentum,
+            hopfield_momentum_state,
+            HopfieldMomentumConfig,
+            "hopfield_momentum",
+            MomentumTrainResult,
+        ),
+        (
+            hopfield_kalman,
+            hopfield_kalman_state,
+            HopfieldKalmanConfig,
+            "hopfield_kalman",
+            KalmanTrainResult,
+        ),
+    ):
+        if (policy is None) != (state is None):
+            raise ValueError(f"{option} and {option}_state must be supplied together.")
+        if policy is None:
+            continue
+        if not isinstance(policy, policy_type):
+            raise ValueError(f"{option} must be a {policy_type.__name__}.")
+        if bank_policy is not None:
+            raise ValueError("Choose one Hopfield adaptation policy per training run.")
+        bank_policy, bank_state = policy, state
+        bank_state_arg, bank_result_type = f"{option}_state", result_type
+    if bank_policy is not None:
+        _validate_hopfield_adaptation(
+            structure, algorithm, bank_policy, bank_state, node_buffers, bank_state_arg
+        )
 
     if opt_state is None:
         opt_state = optimizer.init(params)
@@ -695,7 +790,8 @@ def train(
         params = jax.device_put(params, replicated)
         opt_state = jax.device_put(opt_state, replicated)
         node_buffers = jax.device_put(node_buffers, replicated)
-        hopfield_ema_state = jax.device_put(hopfield_ema_state, replicated)
+        bank_state = jax.device_put(bank_state, replicated)
+    bank_context = {bank_state_arg: bank_state} if bank_state_arg is not None else {}
 
     # The step returns the batch's GraphState only when a callback will read
     # it; without one the state is dropped inside the step.
@@ -706,7 +802,7 @@ def train(
         algorithm=algorithm,
         with_state=with_state,
         donate=True,
-        hopfield_ema=hopfield_ema,
+        bank_policy=bank_policy,
     )
 
     if "num_epochs" not in config:
@@ -776,11 +872,12 @@ def train(
                 batch,
                 batch_key,
                 node_buffers=node_buffers,
-                hopfield_ema_state=hopfield_ema_state,
+                bank_state=bank_state,
             )
             state = extras[0] if with_state else None
-            if hopfield_ema is not None:
-                hopfield_ema_state = extras[-1]
+            if bank_state_arg is not None:
+                bank_state = extras[-1]
+                bank_context[bank_state_arg] = bank_state
             del extras
             step += 1
             batches_run += 1
@@ -814,7 +911,7 @@ def train(
                         batch_key=batch_key,
                         batch=batch,
                         metrics=float_metrics,
-                        hopfield_ema_state=hopfield_ema_state,
+                        **bank_context,
                     )
                     replaced = iter_callback(ctx)
                     if replaced is not None:
@@ -852,7 +949,7 @@ def train(
                 rng_key=rng_key,
                 epoch_key=epoch_key,
                 metrics=epoch_means,
-                hopfield_ema_state=hopfield_ema_state,
+                **bank_context,
             )
             replaced = epoch_callback(epoch_ctx)
             if replaced is not None:
@@ -871,8 +968,8 @@ def train(
         iter_results=iter_results,
         epoch_results=epoch_results,
     )
-    if hopfield_ema_state is not None:
-        return AdaptiveTrainResult(*result, hopfield_ema_state)
+    if bank_result_type is not None:
+        return bank_result_type(*result, bank_state)
     return result
 
 

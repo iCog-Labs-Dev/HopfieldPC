@@ -1,4 +1,6 @@
-"""Integration checks for fixed Hopfield banks in the training API."""
+"""Integration checks for fixed and adaptive Hopfield banks in the training API."""
+
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -14,12 +16,25 @@ from fabricpc.graph_assembly import TaskMap, graph
 from fabricpc.graph_initialization import initialize_graph_state, initialize_params
 from fabricpc.hopfield import (
     HopfieldEMAConfig,
+    HopfieldKalmanConfig,
+    HopfieldMomentumConfig,
     initialize_hopfield_ema,
+    initialize_hopfield_kalman,
+    initialize_hopfield_momentum,
     prepare_hopfield_bank,
     update_hopfield_ema,
+    update_hopfield_kalman,
+    update_hopfield_momentum,
 )
 from fabricpc.nodes import HopfieldLinear, Linear
-from fabricpc.training import AdaptiveTrainResult, evaluate, make_train_step, train
+from fabricpc.training import (
+    AdaptiveTrainResult,
+    KalmanTrainResult,
+    MomentumTrainResult,
+    evaluate,
+    make_train_step,
+    train,
+)
 
 
 @pytest.fixture
@@ -196,21 +211,43 @@ def test_evaluate_uses_fixed_bank_with_free_targets(
     )
 
 
+@pytest.mark.parametrize("method", ["ema", "momentum", "kalman"])
 def test_adaptive_train_reads_one_snapshot_and_commits_once_per_batch(
-    structure, rng_key, batches, banks, mesh
+    structure, rng_key, batches, banks, mesh, method
 ):
     params = initialize_params(structure, rng_key)
     optimizer = optax.adamw(learning_rate=0.01, weight_decay=0.2)
-    policy = HopfieldEMAConfig("hidden", alpha=0.25)
-    initial = initialize_hopfield_ema(
-        banks[0]["hopfield_memory"], active_mask=[True, False, True]
-    )
+    if method == "ema":
+        policy = HopfieldEMAConfig("hidden", alpha=0.25)
+        initialize = initialize_hopfield_ema
+        update_bank = partial(update_hopfield_ema, alpha=policy.alpha)
+        result_type = AdaptiveTrainResult
+    elif method == "momentum":
+        policy = HopfieldMomentumConfig("hidden", gamma=0.5)
+        initialize = initialize_hopfield_momentum
+        update_bank = partial(update_hopfield_momentum, gamma=policy.gamma)
+        result_type = MomentumTrainResult
+    else:
+        policy = HopfieldKalmanConfig("hidden", process_noise=0.25, noise_floor=0.1)
+        initialize = initialize_hopfield_kalman
+        update_bank = partial(
+            update_hopfield_kalman,
+            process_noise=policy.process_noise,
+            noise_floor=policy.noise_floor,
+        )
+        result_type = KalmanTrainResult
+    # A single active Kalman slot forces both data shards to contribute to
+    # the same mean and variance. The reference below runs on the full host batch.
+    active_mask = [True, False, method != "kalman"]
+    initial = initialize(banks[0]["hopfield_memory"], active_mask=active_mask)
+    policy_arg = f"hopfield_{method}"
+    state_arg = f"{policy_arg}_state"
     batches_seen = []
     epoch_banks = []
 
     def on_batch(ctx):
         saved_params = jax.tree_util.tree_map(jnp.copy, ctx.params)
-        batches_seen.append((ctx.state, ctx.hopfield_ema_state, saved_params))
+        batches_seen.append((ctx.state, getattr(ctx, state_arg), saved_params))
 
     result = train(
         params,
@@ -221,10 +258,9 @@ def test_adaptive_train_reads_one_snapshot_and_commits_once_per_batch(
         rng_key,
         mesh=mesh,
         verbose=False,
-        hopfield_ema=policy,
-        hopfield_ema_state=initial,
         iter_callback=on_batch,
-        epoch_callback=lambda ctx: epoch_banks.append(ctx.hopfield_ema_state),
+        epoch_callback=lambda ctx: epoch_banks.append(getattr(ctx, state_arg)),
+        **{policy_arg: policy, state_arg: initial},
     )
 
     # Reproduce the order with the ordinary fixed-bank step. The buffers
@@ -250,16 +286,14 @@ def test_adaptive_train_reads_one_snapshot_and_commits_once_per_batch(
             fixed_episode.nodes["hidden"].z_latent,
             atol=1e-7,
         )
-        bank = update_hopfield_ema(
-            bank, fixed_episode.nodes["hidden"].z_latent, alpha=policy.alpha
-        )
+        bank = update_bank(bank, jax.device_get(fixed_episode.nodes["hidden"].z_latent))
         for actual, expected in zip(committed_bank, bank, strict=True):
             np.testing.assert_allclose(actual, expected, atol=1e-7)
         assert max_param_diff(committed_params, params) < 1e-7
 
-    assert isinstance(result, AdaptiveTrainResult)
+    assert isinstance(result, result_type)
     assert max_param_diff(result.params, params) < 1e-7
-    final = result.hopfield_ema_state
+    final = getattr(result, state_arg)
     (epoch_bank,) = epoch_banks
     for actual, expected in zip(epoch_bank, final, strict=True):
         np.testing.assert_array_equal(actual, expected)
@@ -278,6 +312,41 @@ def test_adaptive_train_reads_one_snapshot_and_commits_once_per_batch(
     )
     active = np.asarray(initial.active_mask)
     assert not np.allclose(first_snapshot[active], second_snapshot[active])
+
+
+def test_train_rejects_invalid_restored_kalman_uncertainty(structure, rng_key, batches):
+    policy = HopfieldKalmanConfig("hidden", process_noise=0.25, noise_floor=0.1)
+    bank = initialize_hopfield_kalman(jnp.ones((2, 2)))
+    args = (
+        initialize_params(structure, rng_key),
+        structure,
+        ListLoader(batches),
+        optax.adamw(0.01),
+        {"num_epochs": 1},
+        rng_key,
+    )
+    with pytest.raises(ValueError, match="must be supplied together"):
+        train(*args, hopfield_kalman=policy)
+    with pytest.raises(ValueError, match="Choose one Hopfield adaptation policy"):
+        train(
+            *args,
+            hopfield_momentum=HopfieldMomentumConfig("hidden", gamma=0.5),
+            hopfield_momentum_state=initialize_hopfield_momentum(bank.memory),
+            hopfield_kalman=policy,
+            hopfield_kalman_state=bank,
+        )
+    for uncertainty in (
+        jnp.ones((2, 1)),
+        jnp.ones((2,), dtype=jnp.int32),
+        jnp.asarray([0.0, -1.0]),
+        jnp.asarray([1.0, np.inf]),
+    ):
+        with pytest.raises(ValueError, match="uncertainty"):
+            train(
+                *args,
+                hopfield_kalman=policy,
+                hopfield_kalman_state=bank._replace(uncertainty=uncertainty),
+            )
 
 
 def test_adaptive_train_rejects_ambiguous_or_invalid_state(structure, rng_key, batches):
@@ -315,3 +384,55 @@ def test_adaptive_train_rejects_ambiguous_or_invalid_state(structure, rng_key, b
             hopfield_ema_state=bank._replace(update_counts=jnp.asarray([-1, 0])),
             verbose=False,
         )
+
+
+def test_train_validates_momentum_policy_and_restored_velocity(
+    structure, rng_key, batches
+):
+    policy = HopfieldMomentumConfig("hidden", gamma=0.5)
+    bank = initialize_hopfield_momentum(jnp.ones((2, 2)))
+    ema_policy = HopfieldEMAConfig("hidden", alpha=0.25)
+    ema_bank = initialize_hopfield_ema(bank.memory)
+    args = (
+        initialize_params(structure, rng_key),
+        structure,
+        ListLoader(batches),
+        optax.adamw(0.01),
+        {"num_epochs": 1},
+        rng_key,
+    )
+    with pytest.raises(ValueError, match="must be supplied together"):
+        train(*args, hopfield_momentum=policy)
+    with pytest.raises(ValueError, match="Choose one Hopfield adaptation policy"):
+        train(
+            *args,
+            hopfield_ema=ema_policy,
+            hopfield_ema_state=ema_bank,
+            hopfield_momentum=policy,
+            hopfield_momentum_state=bank,
+        )
+    with pytest.raises(ValueError, match="through hopfield_momentum_state only"):
+        train(
+            *args,
+            hopfield_momentum=policy,
+            hopfield_momentum_state=bank,
+            node_buffers={"hidden": bank.node_buffers()},
+        )
+    with pytest.raises(ValueError, match="requires algorithm='pc'"):
+        train(
+            *args,
+            hopfield_momentum=policy,
+            hopfield_momentum_state=bank,
+            algorithm="backprop",
+        )
+    for velocity in (
+        jnp.ones((2, 1)),
+        jnp.full((2, 2), np.nan),
+        jnp.ones((2, 2), dtype=jnp.int32),
+    ):
+        with pytest.raises(ValueError, match="velocity"):
+            train(
+                *args,
+                hopfield_momentum=policy,
+                hopfield_momentum_state=bank._replace(velocity=velocity),
+            )
