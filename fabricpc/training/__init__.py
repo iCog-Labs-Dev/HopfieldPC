@@ -13,6 +13,7 @@ from fabricpc.training.generation import generate
 from fabricpc.training.metrics import EvalMetric
 from fabricpc.training.regime_probe import RegimeProbe, read_regime_csv
 from fabricpc.training.trainer import (
+    AdaptiveTrainResult,
     EpochContext,
     IterContext,
     TrainResult,
@@ -39,6 +40,7 @@ __all__ = [
     "grad_denominator",
     "pc_weight_gradients",
     "TrainResult",
+    "AdaptiveTrainResult",
     "EpochContext",
     "IterContext",
     "EvalMetric",

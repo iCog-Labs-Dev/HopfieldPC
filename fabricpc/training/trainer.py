@@ -71,6 +71,13 @@ from fabricpc.graph_initialization.state_initializer import (
     FeedforwardStateInit,
     initialize_graph_state,
 )
+from fabricpc.hopfield.adaptation import (
+    HopfieldEMAConfig,
+    HopfieldEMAState,
+    _validate_ema_state,
+    update_hopfield_ema,
+)
+from fabricpc.nodes.hopfield_linear import HopfieldLinear
 from fabricpc.training.metrics import as_eval_metric, default_metrics
 
 ALGORITHMS = ("pc", "backprop")
@@ -102,6 +109,17 @@ class TrainResult(NamedTuple):
     epoch_results: list
 
 
+class AdaptiveTrainResult(NamedTuple):
+    """Training result with the bank and counters needed to resume EMA."""
+
+    params: GraphParams
+    opt_state: optax.OptState
+    step: int
+    iter_results: list
+    epoch_results: list
+    hopfield_ema_state: HopfieldEMAState
+
+
 class EpochContext(NamedTuple):
     """Context passed to ``epoch_callback`` at the end of each epoch.
 
@@ -110,6 +128,8 @@ class EpochContext(NamedTuple):
     training metrics. ``rng_key`` is the base training key and ``epoch_key``
     is ``fold_in(rng_key, epoch_idx)``, the key this epoch's batch keys
     derive from. ``algorithm`` is the ``algorithm`` passed to :func:`train`.
+    ``hopfield_ema_state`` is the committed bank and counters paired with
+    these parameters when EMA is enabled.
 
     Note: the internal training step donates the params/opt_state buffers,
     so ``params``/``opt_state`` are valid during the callback but must be
@@ -127,14 +147,14 @@ class EpochContext(NamedTuple):
     metrics: Dict[str, float]
     algorithm: Algorithm
     epoch_key: jax.Array
+    hopfield_ema_state: HopfieldEMAState | None = None
 
 
 class IterContext(NamedTuple):
     """Context passed to ``iter_callback`` after each batch's update.
 
-    A superset of :class:`EpochContext`: its fields first, in its order, then
-    the per-batch ones. Grows by field addition at the end, never by
-    positional breakage — read fields by name.
+    Shares the epoch-level values with :class:`EpochContext` and adds
+    per-batch values. New fields are appended — read fields by name.
 
     ``step`` counts optimizer updates applied in this :func:`train` call,
     this batch included. ``state`` is the GraphState the step produced for
@@ -144,6 +164,10 @@ class IterContext(NamedTuple):
     sharding) and ``batch_key`` (``fold_in(epoch_key, batch_idx)``) is the
     key the step used for latent initialization. ``metrics`` holds this
     batch's float metrics.
+
+    ``hopfield_ema_state`` is the committed bank for the next batch, paired
+    with the updated parameters. ``state`` still contains the snapshot that
+    this batch used during inference. The EMA state is safe to retain.
 
     Buffer lifetimes: ``params``/``opt_state`` are donated by the next step,
     so copy them if retained past the callback (the ``EpochContext`` caveat).
@@ -166,6 +190,7 @@ class IterContext(NamedTuple):
     state: GraphState
     batch_key: jax.Array
     batch: Dict[str, jnp.ndarray]
+    hopfield_ema_state: HopfieldEMAState | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -315,6 +340,37 @@ def _validate_algorithm(algorithm: str, structure: GraphStructure) -> None:
         raise ValueError(f"Unknown algorithm {algorithm!r}; choose from {ALGORITHMS}")
 
 
+def _validate_hopfield_ema(structure, algorithm, config, state, node_buffers):
+    if (config is None) != (state is None):
+        raise ValueError(
+            "hopfield_ema and hopfield_ema_state must be supplied together."
+        )
+    if config is None:
+        return
+    if algorithm != "pc":
+        raise ValueError("Hopfield EMA requires algorithm='pc'.")
+
+    name = config.node_name
+    node = structure.nodes.get(name)
+    if (
+        node is None
+        or not isinstance(node, HopfieldLinear)
+        or node.node_info.in_degree == 0
+        or node.node_info.out_degree == 0
+        or name in structure.task_map.values()
+    ):
+        raise ValueError(
+            f"Hopfield EMA requires an unclamped HopfieldLinear hidden node: {name!r}."
+        )
+    if node_buffers is not None and name in node_buffers:
+        raise ValueError(
+            f"Supply the bank for {name!r} through hopfield_ema_state only."
+        )
+    _validate_ema_state(state)
+    if state.memory.shape[1:] != node.node_info.shape:
+        raise ValueError(f"Hopfield EMA bank width must match the latent of {name!r}.")
+
+
 # ---------------------------------------------------------------------------
 # The unified step
 # ---------------------------------------------------------------------------
@@ -444,7 +500,9 @@ def _batch_grads(params, batch, structure, rng_key, *, algorithm, node_buffers):
     return grads, metrics, state
 
 
-def _make_step(structure, optimizer, *, algorithm, with_state, donate):
+def _make_step(
+    structure, optimizer, *, algorithm, with_state, donate, hopfield_ema=None
+):
     """Build the jitted per-batch step.
 
     ``with_state=True`` returns the final GraphState: :func:`make_train_step`
@@ -452,10 +510,21 @@ def _make_step(structure, optimizer, *, algorithm, with_state, donate):
     so the callback's :class:`IterContext` can carry it. ``donate=True``
     donates the params/opt_state buffers (``donate_argnums=(0, 1)``) — used
     by the internal loop, where donation removes a full extra
-    params+opt_state copy from peak memory.
+    params+opt_state copy from peak memory. An EMA policy appends the next
+    bank state to the outputs.
     """
 
-    def step(params, opt_state, batch, rng_key, *, node_buffers=None):
+    def step(
+        params, opt_state, batch, rng_key, *, node_buffers=None, hopfield_ema_state=None
+    ):
+        if hopfield_ema is not None:
+            node_name = hopfield_ema.node_name
+            node_buffers = {
+                **(node_buffers or {}),
+                node_name: hopfield_ema_state.node_buffers(),
+            }
+        elif hopfield_ema_state is not None:
+            raise ValueError("An EMA bank requires a configured Hopfield EMA policy.")
         grads, metrics, state = _batch_grads(
             params,
             batch,
@@ -466,9 +535,19 @@ def _make_step(structure, optimizer, *, algorithm, with_state, donate):
         )
         updates, opt_state = optimizer.update(grads, opt_state, params)
         params = cast(GraphParams, optax.apply_updates(params, updates))
+        result = (params, opt_state, metrics)
         if with_state:
-            return params, opt_state, metrics, state
-        return params, opt_state, metrics
+            result += (state,)
+        if hopfield_ema is not None:
+            # Observations come from the inference just completed, before
+            # the parameter update. The returned bank is for the next batch.
+            next_bank = update_hopfield_ema(
+                hopfield_ema_state,
+                state.nodes[node_name].z_latent,
+                alpha=hopfield_ema.alpha,
+            )
+            result += (next_bank,)
+        return result
 
     return jax.jit(step, donate_argnums=(0, 1) if donate else ())
 
@@ -537,7 +616,9 @@ def train(
     epoch_callback: Optional[Callable[[EpochContext], Any]] = None,
     iter_callback: Optional[Callable[[IterContext], Any]] = None,
     node_buffers: Optional[Dict[str, NodeBuffers]] = None,
-) -> TrainResult:
+    hopfield_ema: HopfieldEMAConfig | None = None,
+    hopfield_ema_state: HopfieldEMAState | None = None,
+) -> TrainResult | AdaptiveTrainResult:
     """Train a FabricPC graph with PC or backprop.
 
     Args:
@@ -579,13 +660,23 @@ def train(
             propagate.
         node_buffers: Non-trainable runtime arrays keyed by node name,
             shared across batches in this call and replicated under ``mesh``.
+        hopfield_ema: Opt-in local EMA policy for an unclamped HopfieldLinear
+            hidden node. Uses pre-optimizer, settled training latents.
+        hopfield_ema_state: The starting or restored bank and counters for
+            the EMA policy. Supply this instead of a ``node_buffers`` entry
+            for the adapting node. Other nodes can still use ``node_buffers``.
 
     Returns:
         :class:`TrainResult` — pass ``result.opt_state`` and
-        ``start_epoch=k`` back in to resume.
+        ``start_epoch=k`` back in to resume. With EMA enabled, an
+        :class:`AdaptiveTrainResult` also carries the bank and counters to
+        pass back as ``hopfield_ema_state``.
     """
     _validate_config(config)
     _validate_algorithm(algorithm, structure)
+    _validate_hopfield_ema(
+        structure, algorithm, hopfield_ema, hopfield_ema_state, node_buffers
+    )
 
     if opt_state is None:
         opt_state = optimizer.init(params)
@@ -604,12 +695,18 @@ def train(
         params = jax.device_put(params, replicated)
         opt_state = jax.device_put(opt_state, replicated)
         node_buffers = jax.device_put(node_buffers, replicated)
+        hopfield_ema_state = jax.device_put(hopfield_ema_state, replicated)
 
     # The step returns the batch's GraphState only when a callback will read
     # it; without one the state is dropped inside the step.
     with_state = iter_callback is not None
     step_fn = _make_step(
-        structure, optimizer, algorithm=algorithm, with_state=with_state, donate=True
+        structure,
+        optimizer,
+        algorithm=algorithm,
+        with_state=with_state,
+        donate=True,
+        hopfield_ema=hopfield_ema,
     )
 
     if "num_epochs" not in config:
@@ -673,15 +770,18 @@ def train(
                     continue
                 batch = {k: jax.device_put(v, batch_sharding) for k, v in batch.items()}
             batch_key = jax.random.fold_in(epoch_key, batch_idx)
-            if with_state:
-                params, opt_state, metrics, state = step_fn(
-                    params, opt_state, batch, batch_key, node_buffers=node_buffers
-                )
-            else:
-                params, opt_state, metrics = step_fn(
-                    params, opt_state, batch, batch_key, node_buffers=node_buffers
-                )
-                state = None
+            params, opt_state, metrics, *extras = step_fn(
+                params,
+                opt_state,
+                batch,
+                batch_key,
+                node_buffers=node_buffers,
+                hopfield_ema_state=hopfield_ema_state,
+            )
+            state = extras[0] if with_state else None
+            if hopfield_ema is not None:
+                hopfield_ema_state = extras[-1]
+            del extras
             step += 1
             batches_run += 1
             epoch_sums = (
@@ -714,6 +814,7 @@ def train(
                         batch_key=batch_key,
                         batch=batch,
                         metrics=float_metrics,
+                        hopfield_ema_state=hopfield_ema_state,
                     )
                     replaced = iter_callback(ctx)
                     if replaced is not None:
@@ -751,6 +852,7 @@ def train(
                 rng_key=rng_key,
                 epoch_key=epoch_key,
                 metrics=epoch_means,
+                hopfield_ema_state=hopfield_ema_state,
             )
             replaced = epoch_callback(epoch_ctx)
             if replaced is not None:
@@ -762,13 +864,16 @@ def train(
             _tqdm_cls.write(f"Epoch {epoch_offset + 1}/{total_epochs} — {summary}")
 
     progress.close()
-    return TrainResult(
+    result = TrainResult(
         params=params,
         opt_state=opt_state,
         step=step,
         iter_results=iter_results,
         epoch_results=epoch_results,
     )
+    if hopfield_ema_state is not None:
+        return AdaptiveTrainResult(*result, hopfield_ema_state)
+    return result
 
 
 # ---------------------------------------------------------------------------
