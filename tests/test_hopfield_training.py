@@ -19,10 +19,12 @@ from fabricpc.hopfield import (
     HopfieldHybridConfig,
     HopfieldKalmanConfig,
     HopfieldMomentumConfig,
+    HopfieldPruningConfig,
     initialize_hopfield_ema,
     initialize_hopfield_hybrid,
     initialize_hopfield_kalman,
     initialize_hopfield_momentum,
+    initialize_hopfield_pruning,
     prepare_hopfield_bank,
     update_hopfield_ema,
     update_hopfield_hybrid,
@@ -35,6 +37,7 @@ from fabricpc.training import (
     HybridTrainResult,
     KalmanTrainResult,
     MomentumTrainResult,
+    PruningTrainResult,
     evaluate,
     make_train_step,
     train,
@@ -372,6 +375,148 @@ def test_train_validates_both_parts_of_restored_hybrid_state(
                 hopfield_hybrid=policy,
                 hopfield_hybrid_state=bank._replace(**{field: invalid}),
             )
+
+
+@pytest.mark.parametrize("method", ["ema", "hybrid"])
+def test_train_prunes_after_full_epoch_and_next_epoch_reads_its_mask(
+    structure, rng_key, batches, banks, mesh, method
+):
+    memory = banks[0]["hopfield_memory"]
+    mask = [True, False, True]
+    if method == "ema":
+        policy = HopfieldEMAConfig("hidden", alpha=0.25)
+        bank = initialize_hopfield_ema(memory, active_mask=mask)
+    else:
+        policy = HopfieldHybridConfig(
+            "hidden", gamma=0.5, process_noise=0.25, noise_floor=0.1
+        )
+        bank = initialize_hopfield_hybrid(memory, active_mask=mask)
+    state_arg = f"hopfield_{method}_state"
+    batch_events = []
+    epoch_events = []
+    result = train(
+        initialize_params(structure, rng_key),
+        structure,
+        ListLoader(batches),
+        optax.adamw(0.01),
+        {"num_epochs": 2},
+        rng_key,
+        mesh=mesh,
+        verbose=False,
+        iter_callback=batch_events.append,
+        epoch_callback=epoch_events.append,
+        hopfield_pruning=HopfieldPruningConfig(
+            min_assignments=5, patience=1, min_active=1
+        ),
+        hopfield_pruning_state=initialize_hopfield_pruning(bank),
+        **{f"hopfield_{method}": policy, state_arg: bank},
+    )
+
+    # No slot can reach five observations in this epoch. Compare the policy
+    # decision with the least-used active slot, including a tie by index.
+    first_epoch_bank = getattr(epoch_events[0], state_arg)
+    first_support = np.asarray(first_epoch_bank.observation_counts)
+    assert first_support.sum() == 4
+    drop = min((0, 2), key=lambda slot: (first_support[slot], slot))
+    next_mask = np.array(mask)
+    next_mask[drop] = False
+    np.testing.assert_array_equal(first_epoch_bank.active_mask, next_mask)
+    for index, ctx in enumerate(batch_events):
+        expected = mask if index < len(batches) else next_mask
+        np.testing.assert_array_equal(
+            ctx.state.nodes["hidden"].buffers["hopfield_active_mask"], expected
+        )
+        np.testing.assert_array_equal(getattr(ctx, state_arg).active_mask, expected)
+
+    assert isinstance(result, PruningTrainResult)
+    final_bank = getattr(result, state_arg)
+    np.testing.assert_array_equal(final_bank.active_mask, next_mask)
+    np.testing.assert_array_equal(
+        final_bank.observation_counts, first_support + 4 * next_mask
+    )
+    assert int(final_bank.version) == 4
+    np.testing.assert_array_equal(
+        result.hopfield_pruning_state.low_support_epochs, next_mask
+    )
+    if mesh is not None:
+        assert final_bank.active_mask.sharding.is_fully_replicated
+        assert (
+            result.hopfield_pruning_state.low_support_epochs.sharding.is_fully_replicated
+        )
+
+
+@pytest.mark.parametrize("reason", ["partial_epoch", "rejected_updates"])
+def test_train_skips_pruning_without_a_supported_full_epoch(
+    structure, rng_key, batches, reason
+):
+    bank = initialize_hopfield_ema(jnp.asarray([[1.0, 0.25], [-0.5, 0.75]]))
+    epochs = 0.5 if reason == "partial_epoch" else 1
+    if reason == "rejected_updates":
+        bank = bank._replace(
+            version=jnp.asarray(jnp.iinfo(jnp.int32).max, dtype=jnp.int32)
+        )
+    result = train(
+        initialize_params(structure, rng_key),
+        structure,
+        ListLoader(batches),
+        optax.adamw(0.01),
+        {"num_epochs": epochs},
+        rng_key,
+        verbose=False,
+        hopfield_ema=HopfieldEMAConfig("hidden", alpha=0.25),
+        hopfield_ema_state=bank,
+        hopfield_pruning=HopfieldPruningConfig(
+            min_assignments=5, patience=1, min_active=1
+        ),
+        hopfield_pruning_state=initialize_hopfield_pruning(bank),
+    )
+    assert result.step == (1 if reason == "partial_epoch" else 2)
+    np.testing.assert_array_equal(result.hopfield_ema_state.active_mask, [True, True])
+    np.testing.assert_array_equal(
+        result.hopfield_pruning_state.low_support_epochs, [0, 0]
+    )
+
+
+def test_train_validates_pruning_policy_and_restored_streaks(
+    structure, rng_key, batches
+):
+    bank = initialize_hopfield_ema(jnp.ones((2, 2)))
+    state = initialize_hopfield_pruning(bank)
+    policy = HopfieldPruningConfig(min_assignments=2, patience=1, min_active=1)
+    args = (
+        initialize_params(structure, rng_key),
+        structure,
+        ListLoader(batches),
+        optax.adamw(0.01),
+        {"num_epochs": 1},
+        rng_key,
+    )
+    with pytest.raises(ValueError, match="must be supplied together"):
+        train(*args, hopfield_pruning=policy)
+    with pytest.raises(ValueError, match="requires an adaptive bank"):
+        train(*args, hopfield_pruning=policy, hopfield_pruning_state=state)
+    adaptive = {
+        "hopfield_ema": HopfieldEMAConfig("hidden", alpha=0.25),
+        "hopfield_ema_state": bank,
+    }
+    with pytest.raises(ValueError, match="min_active"):
+        train(
+            *args,
+            **adaptive,
+            hopfield_pruning=HopfieldPruningConfig(
+                min_assignments=2, patience=1, min_active=3
+            ),
+            hopfield_pruning_state=state,
+        )
+    with pytest.raises(ValueError, match="low_support_epochs"):
+        train(
+            *args,
+            **adaptive,
+            hopfield_pruning=policy,
+            hopfield_pruning_state=state._replace(
+                low_support_epochs=jnp.asarray([-1, 0], dtype=jnp.int32)
+            ),
+        )
 
 
 def test_train_rejects_invalid_restored_kalman_uncertainty(structure, rng_key, batches):
