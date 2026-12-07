@@ -2,7 +2,8 @@
 
 Run ``python examples/hopfield_adaptive_bank.py`` from the repository root
 for EMA. Pass ``--method momentum`` to verify velocity replay or
-``--method kalman`` to verify uncertainty replay.
+``--method kalman`` to verify uncertainty replay. ``--method hybrid``
+verifies both fields together.
 """
 
 from __future__ import annotations
@@ -20,9 +21,11 @@ from fabricpc import setup_jax
 from fabricpc.graph_initialization import initialize_params
 from fabricpc.hopfield import (
     HopfieldEMAConfig,
+    HopfieldHybridConfig,
     HopfieldKalmanConfig,
     HopfieldMomentumConfig,
     initialize_hopfield_ema,
+    initialize_hopfield_hybrid,
     initialize_hopfield_kalman,
     initialize_hopfield_momentum,
 )
@@ -35,6 +38,9 @@ POLICIES = {
     "kalman": HopfieldKalmanConfig(
         node_name="hidden", process_noise=0.25, noise_floor=1.0
     ),
+    "hybrid": HopfieldHybridConfig(
+        node_name="hidden", gamma=0.5, process_noise=0.25, noise_floor=1.0
+    ),
 }
 
 
@@ -43,6 +49,7 @@ def initial_bank(method="ema"):
         "ema": initialize_hopfield_ema,
         "momentum": initialize_hopfield_momentum,
         "kalman": initialize_hopfield_kalman,
+        "hybrid": initialize_hopfield_hybrid,
     }[method]
     return initialize(
         jnp.asarray([[1.0, 0.25], [4.0, -2.0], [-0.5, 0.75]]),
@@ -174,9 +181,12 @@ def main():
         print(f"Checkpoint saved to {args.checkpoint_dir.resolve()}")
 
     bank = getattr(result, f"hopfield_{args.method}_state")
-    label = {"ema": "EMA", "momentum": "momentum", "kalman": "Kalman-inspired"}[
-        args.method
-    ]
+    label = {
+        "ema": "EMA",
+        "momentum": "momentum",
+        "kalman": "Kalman-inspired",
+        "hybrid": "Kalman–momentum",
+    }[args.method]
     print(f"Restored training and the next {label} update match the uninterrupted run.")
     print(
         f"Bank version {int(bank.version)}, observations per slot {bank.observation_counts.tolist()}"
