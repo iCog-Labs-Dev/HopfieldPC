@@ -132,7 +132,8 @@ supplied — both force a per-batch device sync):
 argument (fields, in order: `epoch_idx`, `step`,
 `params`, `opt_state`, `structure`, `config`, `rng_key`, `metrics`,
 `algorithm`, `epoch_key`, `batch_idx`, `state`, `batch_key`, `batch`,
-`hopfield_ema_state`, `hopfield_momentum_state`, `hopfield_kalman_state`;
+`hopfield_ema_state`, `hopfield_momentum_state`, `hopfield_kalman_state`,
+`hopfield_hybrid_state`;
 new fields are appended). `metrics` holds this batch's float
 metrics; `state` is the batch's `GraphState` (settled under PC, the
 feedforward pass under backprop); `batch` is the converted batch dict and
@@ -152,8 +153,9 @@ result = train(..., iter_callback=my_iter_callback)
 **Epoch callback** — called after each epoch with a single `EpochContext`
 argument (fields: `epoch_idx`, `step`, `params`, `opt_state`, `structure`,
 `config`, `rng_key`, `metrics`, `algorithm`, `epoch_key`, `hopfield_ema_state`,
-`hopfield_momentum_state`, `hopfield_kalman_state`; new fields are appended; `epoch_key` is
-`fold_in(rng_key, epoch_idx)`, the key the epoch's batch keys derive from):
+`hopfield_momentum_state`, `hopfield_kalman_state`, `hopfield_hybrid_state`;
+new fields are appended; `epoch_key` is `fold_in(rng_key, epoch_idx)`, the key the
+epoch's batch keys derive from):
 
 ```python
 from fabricpc.training import EpochContext, evaluate
@@ -168,11 +170,12 @@ result = train(..., epoch_callback=my_epoch_callback)
 
 With Hopfield adaptation enabled, both callbacks provide the committed adaptive
 state paired with `ctx.params` and `ctx.opt_state`. Read `ctx.hopfield_ema_state`
-for EMA, `ctx.hopfield_momentum_state` for momentum and its velocities, or
-`ctx.hopfield_kalman_state` for Kalman-inspired adaptation and its uncertainties.
+for EMA, `ctx.hopfield_momentum_state` for momentum and its velocities,
+`ctx.hopfield_kalman_state` for Kalman-inspired adaptation and its uncertainties, or
+`ctx.hopfield_hybrid_state` for the hybrid with both velocities and uncertainties.
 The iteration callback's `ctx.state` contains the bank snapshot used for that
 batch's inference. You can retain the committed adaptive state after the callback.
-These fields default to `None`. [EMA](../hopfield/step3.md) · [Momentum](../hopfield/step4.md) · [Kalman-inspired](../hopfield/step5.md)
+These fields default to `None`. [EMA](../hopfield/step3.md) · [Momentum](../hopfield/step4.md) · [Kalman-inspired](../hopfield/step5.md) · [Hybrid](../hopfield/step6.md)
 
 Contract guarantees:
 
