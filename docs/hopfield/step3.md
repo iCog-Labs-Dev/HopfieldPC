@@ -43,15 +43,17 @@ p_i=\frac{\exp(s_i)}{\sum_{j\in A}\exp(s_j)},\qquad
 R_t=\sum_{i\in A}p_i m_i.
 $$
 
-The adapter adds $\lambda E_H$ to the hidden node's own Gaussian energy. Including the output's Gaussian energy gives the graph energy per sample below. The scalar $\lambda$ is `hopfield_strength`.
+**Hopfield energy.** Take half the squared norm of the hidden latent, then subtract the log-sum-exp of the active scores divided by $\beta$.
 
-$$
-\begin{aligned}
-E_H(z_t;M_k) &= \tfrac12\lVert z_t\rVert^2
-  - \tfrac1\beta\log\sum_{i\in A}\exp(s_i),\\
-E_t &= E_{\mathrm{PC},t}+\lambda E_H(z_t;M_k).
-\end{aligned}
-$$
+```math
+E_H(z_t; M_k) = \frac{1}{2}\lVert z_t\rVert^2 - \frac{1}{\beta}\log\left(\sum_{i\in A}\exp(s_i)\right).
+```
+
+**Total graph energy per sample.** Add the scaled Hopfield energy to the hidden and output Gaussian energies, which together give the predictive-coding energy. The scale $\lambda$ is `hopfield_strength`.
+
+```math
+E_t = E_{\mathrm{PC},t} + \lambda E_H(z_t; M_k).
+```
 
 **Take the combined step.** Differentiating the added energy gives $\lambda(z_t-R_t)$. This is where Hopfield retrieval enters the hidden-state update.
 
