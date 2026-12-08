@@ -183,6 +183,11 @@ With pruning enabled, the epoch callback receives the post-pruning bank and
 resume. The iteration callback's pruning state comes from the preceding
 completed decision. [Prototype pruning](../hopfield/step7.md)
 
+With `hopfield_spawning`, the epoch callback receives the bank after any
+principal-axis splits. Save that bank and the spawning policy for replay.
+When both policies are enabled, spawning runs after pruning and can reuse a
+slot deactivated at that boundary. [Prototype spawning](../hopfield/step8.md)
+
 Contract guarantees:
 
 - Callback exceptions propagate — the Bayesian tuner's pruning is

@@ -59,6 +59,7 @@ import warnings
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import optax
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from tqdm.auto import tqdm as _tqdm_cls
@@ -94,6 +95,12 @@ from fabricpc.hopfield.pruning import (
     HopfieldPruningState,
     _validate_pruning_state,
     prune_hopfield_bank,
+)
+from fabricpc.hopfield.spawning import (
+    HopfieldSpawningConfig,
+    _spawning_assignments,
+    _validate_spawning_bank,
+    spawn_hopfield_bank,
 )
 from fabricpc.nodes.hopfield_linear import HopfieldLinear
 from fabricpc.training.metrics import as_eval_metric, default_metrics
@@ -582,7 +589,14 @@ def _batch_grads(params, batch, structure, rng_key, *, algorithm, node_buffers):
 
 
 def _make_step(
-    structure, optimizer, *, algorithm, with_state, donate, bank_policy=None
+    structure,
+    optimizer,
+    *,
+    algorithm,
+    with_state,
+    donate,
+    bank_policy=None,
+    collect_spawning=False,
 ):
     """Build the jitted per-batch step.
 
@@ -592,7 +606,8 @@ def _make_step(
     donates the params/opt_state buffers (``donate_argnums=(0, 1)``) — used
     by the internal loop, where donation removes a full extra
     params+opt_state copy from peak memory. An adaptation policy appends the next
-    bank state to the outputs.
+    bank state to the outputs. Spawning also emits the settled latents and
+    their accepted slot assignments before the returned bank state.
     """
 
     def step(params, opt_state, batch, rng_key, *, node_buffers=None, bank_state=None):
@@ -641,6 +656,12 @@ def _make_step(
                     gamma=bank_policy.gamma,
                     process_noise=bank_policy.process_noise,
                     noise_floor=bank_policy.noise_floor,
+                )
+            if collect_spawning:
+                result += (
+                    _spawning_assignments(
+                        bank_state, latents, next_bank.version != bank_state.version
+                    ),
                 )
             result += (next_bank,)
         return result
@@ -722,6 +743,7 @@ def train(
     hopfield_hybrid_state: HopfieldHybridState | None = None,
     hopfield_pruning: HopfieldPruningConfig | None = None,
     hopfield_pruning_state: HopfieldPruningState | None = None,
+    hopfield_spawning: HopfieldSpawningConfig | None = None,
 ) -> (
     TrainResult
     | AdaptiveTrainResult
@@ -793,6 +815,9 @@ def train(
             Requires one of the adaptive Hopfield policies and its bank.
         hopfield_pruning_state: Starting or restored low-support streaks for
             the pruning policy.
+        hopfield_spawning: Optional epoch-end prototype splits for Kalman or
+            hybrid banks. Retains accepted settled latents on the host for the
+            current full epoch. When both policies are enabled, pruning runs first.
 
     Returns:
         :class:`TrainResult` — pass ``result.opt_state`` and
@@ -864,6 +889,10 @@ def train(
         if bank_policy is None:
             raise ValueError("Hopfield pruning requires an adaptive bank policy.")
         _validate_pruning_state(hopfield_pruning_state, bank_state, hopfield_pruning)
+    if hopfield_spawning is not None:
+        if not isinstance(hopfield_spawning, HopfieldSpawningConfig):
+            raise ValueError("hopfield_spawning must be a HopfieldSpawningConfig.")
+        _validate_spawning_bank(bank_state, hopfield_spawning)
 
     if opt_state is None:
         opt_state = optimizer.init(params)
@@ -900,6 +929,7 @@ def train(
         with_state=with_state,
         donate=True,
         bank_policy=bank_policy,
+        collect_spawning=hopfield_spawning is not None,
     )
 
     if "num_epochs" not in config:
@@ -935,6 +965,8 @@ def train(
     epoch_results: List[Any] = []
     for epoch_offset in range(total_epochs):
         epoch_idx = start_epoch + epoch_offset
+        spawn_this_epoch = hopfield_spawning is not None and epoch_offset < full_epochs
+        spawning_batches = []
         max_batches = num_batches if epoch_offset < full_epochs else partial_batches
         epoch_start_counts = (
             bank_state.observation_counts
@@ -980,6 +1012,11 @@ def train(
             if bank_state_arg is not None:
                 bank_state = extras[-1]
                 bank_context[bank_state_arg] = bank_state
+            if spawn_this_epoch:
+                latents, slots = jax.device_get(extras[-2])
+                accepted = slots >= 0
+                if accepted.any():
+                    spawning_batches.append((latents[accepted], slots[accepted]))
             del extras
             step += 1
             batches_run += 1
@@ -1037,6 +1074,21 @@ def train(
             )
             bank_context[bank_state_arg] = bank_state
             bank_context["hopfield_pruning_state"] = hopfield_pruning_state
+
+        if spawning_batches:
+            latents, slots = map(np.concatenate, zip(*spawning_batches, strict=True))
+            bank_state, split_rows = spawn_hopfield_bank(
+                bank_state, latents, slots, policy=hopfield_spawning
+            )
+            bank_context[bank_state_arg] = bank_state
+            if hopfield_pruning_state is not None:
+                hopfield_pruning_state = hopfield_pruning_state._replace(
+                    low_support_epochs=jnp.where(
+                        split_rows, 0, hopfield_pruning_state.low_support_epochs
+                    )
+                )
+                bank_context["hopfield_pruning_state"] = hopfield_pruning_state
+            del latents, slots, spawning_batches
 
         # Epoch boundary: materialize device scalars to floats.
         if not sync_per_batch:

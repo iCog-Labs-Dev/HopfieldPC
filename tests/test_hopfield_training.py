@@ -20,12 +20,14 @@ from fabricpc.hopfield import (
     HopfieldKalmanConfig,
     HopfieldMomentumConfig,
     HopfieldPruningConfig,
+    HopfieldSpawningConfig,
     initialize_hopfield_ema,
     initialize_hopfield_hybrid,
     initialize_hopfield_kalman,
     initialize_hopfield_momentum,
     initialize_hopfield_pruning,
     prepare_hopfield_bank,
+    spawn_hopfield_bank,
     update_hopfield_ema,
     update_hopfield_hybrid,
     update_hopfield_kalman,
@@ -42,6 +44,119 @@ from fabricpc.training import (
     make_train_step,
     train,
 )
+
+
+def test_train_spawns_using_the_full_epoch_and_reads_new_mask_next_epoch(
+    structure, rng_key, batches, mesh
+):
+    initial = initialize_hopfield_hybrid(
+        jnp.asarray([[0.5, 0.25], [0.0, 0.0]]), active_mask=[True, False]
+    )
+    policy = HopfieldSpawningConfig(0.0, 0.5, initial_uncertainty=0.7)
+    events = []
+    epochs = []
+    result = train(
+        initialize_params(structure, rng_key),
+        structure,
+        ListLoader(batches),
+        optax.adamw(0.01),
+        {"num_epochs": 2},
+        rng_key,
+        verbose=False,
+        mesh=mesh,
+        hopfield_hybrid=HopfieldHybridConfig(
+            "hidden", gamma=0.5, process_noise=0.25, noise_floor=1.0
+        ),
+        hopfield_hybrid_state=initial,
+        hopfield_spawning=policy,
+        iter_callback=events.append,
+        epoch_callback=epochs.append,
+    )
+    before = events[1].hopfield_hybrid_state
+    latents = np.concatenate(
+        [np.asarray(ctx.state.nodes["hidden"].z_latent) for ctx in events[:2]]
+    )
+    expected, _ = spawn_hopfield_bank(
+        before, latents, np.zeros(len(latents), dtype=int), policy=policy
+    )
+    spawned = epochs[0].hopfield_hybrid_state
+    np.testing.assert_array_equal(spawned.active_mask, [True, True])
+    np.testing.assert_array_equal(spawned.memory, expected.memory)
+    np.testing.assert_array_equal(spawned.uncertainty, jnp.full((2,), 0.7))
+    np.testing.assert_array_equal(spawned.velocity, np.zeros((2, 2)))
+    assert int(spawned.version) == 2
+    for ctx in events[:2]:
+        np.testing.assert_array_equal(
+            ctx.state.nodes["hidden"].buffers["hopfield_active_mask"], [True, False]
+        )
+    assert_bank_equal(
+        events[2].state.nodes["hidden"].buffers, spawned.node_buffers(), mesh
+    )
+    np.testing.assert_array_equal(
+        result.hopfield_hybrid_state.active_mask, [True, True]
+    )
+
+
+def test_train_prunes_first_and_spawning_reuses_slot_and_resets_streaks(
+    structure, rng_key, batches
+):
+    initial = initialize_hopfield_hybrid(jnp.asarray([[0.5, 0.25], [-0.5, 0.75]]))
+    result = train(
+        initialize_params(structure, rng_key),
+        structure,
+        ListLoader(batches),
+        optax.adamw(0.01),
+        {"num_epochs": 1},
+        rng_key,
+        verbose=False,
+        hopfield_hybrid=HopfieldHybridConfig(
+            "hidden", gamma=0.5, process_noise=0.25, noise_floor=1.0
+        ),
+        hopfield_hybrid_state=initial,
+        hopfield_pruning=HopfieldPruningConfig(
+            min_assignments=5, patience=1, min_active=1
+        ),
+        hopfield_pruning_state=initialize_hopfield_pruning(initial),
+        hopfield_spawning=HopfieldSpawningConfig(0.0, 0.5, initial_uncertainty=0.6),
+    )
+    bank = result.hopfield_hybrid_state
+    np.testing.assert_array_equal(bank.active_mask, [True, True])
+    np.testing.assert_array_equal(bank.uncertainty, jnp.full((2,), 0.6))
+    np.testing.assert_array_equal(bank.velocity, np.zeros((2, 2)))
+    np.testing.assert_array_equal(
+        result.hopfield_pruning_state.low_support_epochs, [0, 0]
+    )
+    assert int(bank.observation_counts.sum()) == 4
+
+
+@pytest.mark.parametrize("reason", ["partial", "rejected"])
+def test_train_spawning_ignores_partial_epochs_and_rejected_batches(
+    structure, rng_key, batches, reason
+):
+    bank = initialize_hopfield_kalman(
+        jnp.asarray([[0.5, 0.25], [-0.5, 0.75]]), active_mask=[True, False]
+    )
+    if reason == "rejected":
+        bank = bank._replace(
+            version=jnp.asarray(jnp.iinfo(jnp.int32).max, dtype=jnp.int32)
+        )
+    result = train(
+        initialize_params(structure, rng_key),
+        structure,
+        ListLoader(batches),
+        optax.adamw(0.01),
+        {"num_epochs": 0.5 if reason == "partial" else 1},
+        rng_key,
+        verbose=False,
+        hopfield_kalman=HopfieldKalmanConfig(
+            "hidden", process_noise=0.25, noise_floor=1.0
+        ),
+        hopfield_kalman_state=bank,
+        hopfield_spawning=HopfieldSpawningConfig(0.0, 0.5),
+    )
+    np.testing.assert_array_equal(
+        result.hopfield_kalman_state.active_mask, [True, False]
+    )
 
 
 @pytest.fixture

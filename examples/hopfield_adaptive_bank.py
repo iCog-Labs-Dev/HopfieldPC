@@ -4,7 +4,8 @@ Run ``python examples/hopfield_adaptive_bank.py`` from the repository root
 for EMA. Pass ``--method momentum`` to verify velocity replay or
 ``--method kalman`` to verify uncertainty replay. ``--method hybrid``
 verifies both fields together. Add ``--prune`` to replay an epoch-end pruning
-decision from the restored streaks.
+decision from the restored streaks. With Kalman or hybrid adaptation,
+``--spawn`` replays a principal-axis split.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from fabricpc.hopfield import (
     HopfieldKalmanConfig,
     HopfieldMomentumConfig,
     HopfieldPruningConfig,
+    HopfieldSpawningConfig,
     initialize_hopfield_ema,
     initialize_hopfield_hybrid,
     initialize_hopfield_kalman,
@@ -46,28 +48,35 @@ POLICIES = {
     ),
 }
 PRUNING = HopfieldPruningConfig(min_assignments=3, patience=2, min_active=1)
+SPAWNING = HopfieldSpawningConfig(
+    uncertainty_threshold=0.35, split_scale=0.5, initial_uncertainty=0.5
+)
 
 
-def initial_bank(method="ema"):
+def initial_bank(method="ema", *, spawn=False):
     initialize = {
         "ema": initialize_hopfield_ema,
         "momentum": initialize_hopfield_momentum,
         "kalman": initialize_hopfield_kalman,
         "hybrid": initialize_hopfield_hybrid,
     }[method]
-    return initialize(
-        jnp.asarray([[1.0, 0.25], [4.0, -2.0], [-0.5, 0.75]]),
-        active_mask=[True, False, True],
-    )
+    memory = jnp.asarray([[1.0, 0.25], [4.0, -2.0], [-0.5, 0.75]])
+    if spawn:
+        if method not in ("kalman", "hybrid"):
+            raise ValueError("Spawning requires the kalman or hybrid method.")
+        return initialize(
+            memory, active_mask=[True, False, False], initial_uncertainty=0.0
+        )
+    return initialize(memory, active_mask=[True, False, True])
 
 
-def restore_checkpoint(directory: Path, *, method="ema", prune=False):
+def restore_checkpoint(directory: Path, *, method="ema", prune=False, spawn=False):
     """Restore into the example's known graph, optimizer, and bank layout."""
     graph, optimizer = make_training_objects(SETTINGS)
     params = initialize_params(graph, jax.random.PRNGKey(0))
     policy_arg = f"hopfield_{method}"
     state_arg = f"{policy_arg}_state"
-    initial = initial_bank(method)
+    initial = initial_bank(method, spawn=spawn)
     target = {
         "params": params,
         "opt_state": optimizer.init(params),
@@ -82,6 +91,8 @@ def restore_checkpoint(directory: Path, *, method="ema", prune=False):
             hopfield_pruning=asdict(PRUNING),
             hopfield_pruning_state=initialize_hopfield_pruning(initial),
         )
+    if spawn:
+        target["hopfield_spawning"] = asdict(SPAWNING)
     with ocp.PyTreeCheckpointer() as checkpointer:
         return checkpointer.restore(
             directory.resolve(),
@@ -90,7 +101,7 @@ def restore_checkpoint(directory: Path, *, method="ema", prune=False):
         )
 
 
-def run_example(directory: Path, *, method="ema", prune=False):
+def run_example(directory: Path, *, method="ema", prune=False, spawn=False):
     """Compare the next prototype update after restore with continuous training."""
     params_key, train_key = jax.random.split(jax.random.PRNGKey(42))
     graph, optimizer = make_training_objects(SETTINGS)
@@ -104,13 +115,15 @@ def run_example(directory: Path, *, method="ema", prune=False):
     policy = POLICIES[method]
     policy_arg = f"hopfield_{method}"
     state_arg = f"{policy_arg}_state"
-    initial = initial_bank(method)
+    initial = initial_bank(method, spawn=spawn)
     options = {policy_arg: policy, state_arg: initial}
     if prune:
         options.update(
             hopfield_pruning=PRUNING,
             hopfield_pruning_state=initialize_hopfield_pruning(initial),
         )
+    if spawn:
+        options["hopfield_spawning"] = SPAWNING
     checkpoint = {}
 
     def save_epoch(ctx):
@@ -126,6 +139,8 @@ def run_example(directory: Path, *, method="ema", prune=False):
         if prune:
             checkpoint["hopfield_pruning"] = asdict(PRUNING)
             checkpoint["hopfield_pruning_state"] = ctx.hopfield_pruning_state
+        if spawn:
+            checkpoint["hopfield_spawning"] = asdict(SPAWNING)
         with ocp.PyTreeCheckpointer() as checkpointer:
             checkpointer.save(directory.resolve(), checkpoint)
 
@@ -140,7 +155,7 @@ def run_example(directory: Path, *, method="ema", prune=False):
         epoch_callback=save_epoch,
         **options,
     )
-    restored = restore_checkpoint(directory, method=method, prune=prune)
+    restored = restore_checkpoint(directory, method=method, prune=prune, spawn=spawn)
     assert_same_tree(restored, checkpoint)
 
     resumed_graph, resumed_optimizer = make_training_objects(restored["settings"])
@@ -150,6 +165,10 @@ def run_example(directory: Path, *, method="ema", prune=False):
         resume_options.update(
             hopfield_pruning=HopfieldPruningConfig(**restored["hopfield_pruning"]),
             hopfield_pruning_state=restored["hopfield_pruning_state"],
+        )
+    if spawn:
+        resume_options["hopfield_spawning"] = HopfieldSpawningConfig(
+            **restored["hopfield_spawning"]
         )
     resumed = train(
         restored["params"],
@@ -201,16 +220,24 @@ def main():
     parser.add_argument(
         "--prune", action="store_true", help="Replay epoch-end pruning."
     )
+    parser.add_argument(
+        "--spawn", action="store_true", help="Replay an epoch-end prototype split."
+    )
     args = parser.parse_args()
+    if args.spawn and args.method not in ("kalman", "hybrid"):
+        parser.error("--spawn requires --method kalman or --method hybrid")
     setup_jax(platform="cpu")
     if args.checkpoint_dir is None:
         with TemporaryDirectory(prefix=f"hopfield-{args.method}-") as scratch:
             result, metrics = run_example(
-                Path(scratch) / "checkpoint", method=args.method, prune=args.prune
+                Path(scratch) / "checkpoint",
+                method=args.method,
+                prune=args.prune,
+                spawn=args.spawn,
             )
     else:
         result, metrics = run_example(
-            args.checkpoint_dir, method=args.method, prune=args.prune
+            args.checkpoint_dir, method=args.method, prune=args.prune, spawn=args.spawn
         )
         print(f"Checkpoint saved to {args.checkpoint_dir.resolve()}")
 
@@ -225,7 +252,7 @@ def main():
     print(
         f"Bank version {int(bank.version)}, observations per slot {bank.observation_counts.tolist()}"
     )
-    if args.prune:
+    if args.prune or args.spawn:
         print(f"Active prototype mask after replay {bank.active_mask.tolist()}")
     print(f"Evaluation energy {metrics['energy']:.6f}")
 

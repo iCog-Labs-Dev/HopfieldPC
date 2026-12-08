@@ -377,15 +377,23 @@ def _nearest_active_prototypes(
     )
 
 
-def _prototype_batch(observations, memory, active_mask):
-    """Prepare observations and compute hard assignments and their summaries."""
+def _assigned_queries(observations, memory, active_mask):
+    """Prepare observations and return their nearest active row, or -1."""
     observations = jax.lax.stop_gradient(jnp.asarray(observations))
     queries, prototypes, mask = prepare_inputs(observations, memory, active_mask)
     valid = jnp.all(jnp.isfinite(queries), axis=1)
     queries = jnp.where(valid[:, None], queries, 0)
 
     nearest = _nearest_active_prototypes(queries, prototypes, mask)
-    assigned = (nearest[:, None] == jnp.arange(memory.shape[0])) & valid[:, None]
+    return queries, prototypes, mask, jnp.where(valid, nearest, -1)
+
+
+def _prototype_batch(observations, memory, active_mask):
+    """Prepare observations and compute hard assignments and their summaries."""
+    queries, prototypes, mask, nearest = _assigned_queries(
+        observations, memory, active_mask
+    )
+    assigned = nearest[:, None] == jnp.arange(memory.shape[0])
     assigned = assigned & mask[None, :]
     counts = jnp.sum(assigned, axis=0, dtype=jnp.int32)
 
