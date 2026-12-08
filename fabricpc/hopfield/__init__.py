@@ -28,6 +28,7 @@ from .pruning import (
     initialize_hopfield_pruning,
     prune_hopfield_bank,
 )
+from .spawning import HopfieldSpawningConfig, spawn_hopfield_bank
 
 __all__ = [
     "HopfieldEMAConfig",
@@ -40,6 +41,7 @@ __all__ = [
     "HopfieldMomentumState",
     "HopfieldPruningConfig",
     "HopfieldPruningState",
+    "HopfieldSpawningConfig",
     "attention_entropy",
     "hopfield_energy",
     "hopfield_retrieve",
@@ -51,6 +53,7 @@ __all__ = [
     "multi_step_retrieve",
     "prepare_hopfield_bank",
     "prune_hopfield_bank",
+    "spawn_hopfield_bank",
     "update_hopfield_ema",
     "update_hopfield_hybrid",
     "update_hopfield_kalman",
