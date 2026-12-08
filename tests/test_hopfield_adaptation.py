@@ -125,19 +125,30 @@ def test_ema_rejects_invalid_rate(alpha):
         update_hopfield_ema(state, jnp.ones((1, 1)), alpha=alpha)
 
 
-@pytest.mark.parametrize("method", ["ema", "momentum", "kalman", "hybrid"])
-def test_adaptive_checkpoint_reproduces_the_next_update(tmp_path, monkeypatch, method):
+@pytest.mark.parametrize(
+    ("method", "prune"),
+    [
+        ("ema", False),
+        ("momentum", False),
+        ("kalman", False),
+        ("hybrid", False),
+        pytest.param("hybrid", True, id="hybrid-pruning"),
+    ],
+)
+def test_adaptive_checkpoint_reproduces_the_next_update(
+    tmp_path, monkeypatch, method, prune
+):
     script = (
         Path(__file__).resolve().parents[1] / "examples" / "hopfield_adaptive_bank.py"
     )
     monkeypatch.syspath_prepend(str(script.parent))
     example = runpy.run_path(str(script))
     directory = tmp_path / "adaptive"
-    result, metrics = example["run_example"](directory, method=method)
+    result, metrics = example["run_example"](directory, method=method, prune=prune)
     state_arg = f"hopfield_{method}_state"
     assert math.isfinite(metrics["energy"])
     assert int(getattr(result, state_arg).version) == 2
-    restored = example["restore_checkpoint"](directory, method=method)
+    restored = example["restore_checkpoint"](directory, method=method, prune=prune)
     state = restored[state_arg]
     assert int(state.version) == 1
     assert int(state.observation_counts.sum()) == 2
@@ -147,3 +158,9 @@ def test_adaptive_checkpoint_reproduces_the_next_update(tmp_path, monkeypatch, m
     if method in ("kalman", "hybrid"):
         initial = example["initial_bank"](method)
         assert np.any(np.asarray(state.uncertainty) != np.asarray(initial.uncertainty))
+    if prune:
+        np.testing.assert_array_equal(state.active_mask, [True, False, True])
+        np.testing.assert_array_equal(
+            restored["hopfield_pruning_state"].low_support_epochs, [1, 0, 1]
+        )
+        assert int(result.hopfield_hybrid_state.active_mask.sum()) == 1

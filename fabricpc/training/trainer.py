@@ -89,6 +89,12 @@ from fabricpc.hopfield.adaptation import (
     update_hopfield_kalman,
     update_hopfield_momentum,
 )
+from fabricpc.hopfield.pruning import (
+    HopfieldPruningConfig,
+    HopfieldPruningState,
+    _validate_pruning_state,
+    prune_hopfield_bank,
+)
 from fabricpc.nodes.hopfield_linear import HopfieldLinear
 from fabricpc.training.metrics import as_eval_metric, default_metrics
 
@@ -165,6 +171,21 @@ class HybridTrainResult(NamedTuple):
     hopfield_hybrid_state: HopfieldHybridState
 
 
+class PruningTrainResult(NamedTuple):
+    """Training result with the selected adaptive bank and its pruning streaks."""
+
+    params: GraphParams
+    opt_state: optax.OptState
+    step: int
+    iter_results: list
+    epoch_results: list
+    hopfield_pruning_state: HopfieldPruningState
+    hopfield_ema_state: HopfieldEMAState | None = None
+    hopfield_momentum_state: HopfieldMomentumState | None = None
+    hopfield_kalman_state: HopfieldKalmanState | None = None
+    hopfield_hybrid_state: HopfieldHybridState | None = None
+
+
 class EpochContext(NamedTuple):
     """Context passed to ``epoch_callback`` at the end of each epoch.
 
@@ -174,7 +195,8 @@ class EpochContext(NamedTuple):
     is ``fold_in(rng_key, epoch_idx)``, the key this epoch's batch keys
     derive from. ``algorithm`` is the ``algorithm`` passed to :func:`train`.
     The selected Hopfield adaptation state holds the committed bank paired
-    with these parameters, when enabled.
+    with these parameters, when enabled. With pruning, the bank mask and
+    ``hopfield_pruning_state`` reflect the completed epoch's decision.
 
     Note: the internal training step donates the params/opt_state buffers,
     so ``params``/``opt_state`` are valid during the callback but must be
@@ -196,6 +218,7 @@ class EpochContext(NamedTuple):
     hopfield_momentum_state: HopfieldMomentumState | None = None
     hopfield_kalman_state: HopfieldKalmanState | None = None
     hopfield_hybrid_state: HopfieldHybridState | None = None
+    hopfield_pruning_state: HopfieldPruningState | None = None
 
 
 class IterContext(NamedTuple):
@@ -216,7 +239,8 @@ class IterContext(NamedTuple):
     The selected Hopfield adaptation state holds the committed bank for the
     next batch, paired with the updated parameters. ``state``
     contains the earlier snapshot used during inference. The adaptation state
-    is safe to retain.
+    is safe to retain. ``hopfield_pruning_state`` holds the streaks from the
+    last completed pruning decision.
 
     Buffer lifetimes: ``params``/``opt_state`` are donated by the next step,
     so copy them if retained past the callback (the ``EpochContext`` caveat).
@@ -243,6 +267,7 @@ class IterContext(NamedTuple):
     hopfield_momentum_state: HopfieldMomentumState | None = None
     hopfield_kalman_state: HopfieldKalmanState | None = None
     hopfield_hybrid_state: HopfieldHybridState | None = None
+    hopfield_pruning_state: HopfieldPruningState | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -695,12 +720,15 @@ def train(
     hopfield_kalman_state: HopfieldKalmanState | None = None,
     hopfield_hybrid: HopfieldHybridConfig | None = None,
     hopfield_hybrid_state: HopfieldHybridState | None = None,
+    hopfield_pruning: HopfieldPruningConfig | None = None,
+    hopfield_pruning_state: HopfieldPruningState | None = None,
 ) -> (
     TrainResult
     | AdaptiveTrainResult
     | MomentumTrainResult
     | KalmanTrainResult
     | HybridTrainResult
+    | PruningTrainResult
 ):
     """Train a FabricPC graph with PC or backprop.
 
@@ -761,6 +789,10 @@ def train(
             HopfieldLinear hidden node.
         hopfield_hybrid_state: The starting or restored bank, velocities,
             uncertainties, and counters for the hybrid policy.
+        hopfield_pruning: Optional slot pruning at the end of each full epoch.
+            Requires one of the adaptive Hopfield policies and its bank.
+        hopfield_pruning_state: Starting or restored low-support streaks for
+            the pruning policy.
 
     Returns:
         :class:`TrainResult` — pass ``result.opt_state`` and
@@ -772,6 +804,8 @@ def train(
         carries ``hopfield_kalman_state``.
         With the hybrid enabled, a :class:`HybridTrainResult` carries
         ``hopfield_hybrid_state``.
+        With pruning enabled, a :class:`PruningTrainResult` carries the
+        selected adaptive bank and ``hopfield_pruning_state``.
     """
     _validate_config(config)
     _validate_algorithm(algorithm, structure)
@@ -820,6 +854,16 @@ def train(
         _validate_hopfield_adaptation(
             structure, algorithm, bank_policy, bank_state, node_buffers, bank_state_arg
         )
+    if (hopfield_pruning is None) != (hopfield_pruning_state is None):
+        raise ValueError(
+            "hopfield_pruning and hopfield_pruning_state must be supplied together."
+        )
+    if hopfield_pruning is not None:
+        if not isinstance(hopfield_pruning, HopfieldPruningConfig):
+            raise ValueError("hopfield_pruning must be a HopfieldPruningConfig.")
+        if bank_policy is None:
+            raise ValueError("Hopfield pruning requires an adaptive bank policy.")
+        _validate_pruning_state(hopfield_pruning_state, bank_state, hopfield_pruning)
 
     if opt_state is None:
         opt_state = optimizer.init(params)
@@ -839,7 +883,12 @@ def train(
         opt_state = jax.device_put(opt_state, replicated)
         node_buffers = jax.device_put(node_buffers, replicated)
         bank_state = jax.device_put(bank_state, replicated)
+        hopfield_pruning_state = jax.device_put(hopfield_pruning_state, replicated)
     bank_context = {bank_state_arg: bank_state} if bank_state_arg is not None else {}
+    prune_epoch = None
+    if hopfield_pruning is not None:
+        bank_context["hopfield_pruning_state"] = hopfield_pruning_state
+        prune_epoch = jax.jit(prune_hopfield_bank, static_argnames=("policy",))
 
     # The step returns the batch's GraphState only when a callback will read
     # it; without one the state is dropped inside the step.
@@ -887,6 +936,11 @@ def train(
     for epoch_offset in range(total_epochs):
         epoch_idx = start_epoch + epoch_offset
         max_batches = num_batches if epoch_offset < full_epochs else partial_batches
+        epoch_start_counts = (
+            bank_state.observation_counts
+            if prune_epoch is not None and epoch_offset < full_epochs
+            else None
+        )
         progress.set_description(f"Epoch {epoch_offset + 1}/{total_epochs}")
 
         # Keys are a pure function of (rng_key, epoch_idx, batch_idx),
@@ -974,6 +1028,16 @@ def train(
             del state
             progress.update(1)
 
+        if epoch_start_counts is not None and batches_run:
+            bank_state, hopfield_pruning_state = prune_epoch(
+                bank_state,
+                hopfield_pruning_state,
+                epoch_start_counts,
+                policy=hopfield_pruning,
+            )
+            bank_context[bank_state_arg] = bank_state
+            bank_context["hopfield_pruning_state"] = hopfield_pruning_state
+
         # Epoch boundary: materialize device scalars to floats.
         if not sync_per_batch:
             batch_metrics = [{k: float(v) for k, v in m.items()} for m in batch_metrics]
@@ -1016,6 +1080,8 @@ def train(
         iter_results=iter_results,
         epoch_results=epoch_results,
     )
+    if hopfield_pruning is not None:
+        return PruningTrainResult(*result, **bank_context)
     if bank_result_type is not None:
         return bank_result_type(*result, bank_state)
     return result

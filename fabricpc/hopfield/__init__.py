@@ -22,6 +22,12 @@ from .adaptation import (
 from .diagnostics import attention_entropy
 from .energy import hopfield_energy
 from .functional import hopfield_retrieve, multi_step_retrieve
+from .pruning import (
+    HopfieldPruningConfig,
+    HopfieldPruningState,
+    initialize_hopfield_pruning,
+    prune_hopfield_bank,
+)
 
 __all__ = [
     "HopfieldEMAConfig",
@@ -32,6 +38,8 @@ __all__ = [
     "HopfieldKalmanState",
     "HopfieldMomentumConfig",
     "HopfieldMomentumState",
+    "HopfieldPruningConfig",
+    "HopfieldPruningState",
     "attention_entropy",
     "hopfield_energy",
     "hopfield_retrieve",
@@ -39,8 +47,10 @@ __all__ = [
     "initialize_hopfield_hybrid",
     "initialize_hopfield_kalman",
     "initialize_hopfield_momentum",
+    "initialize_hopfield_pruning",
     "multi_step_retrieve",
     "prepare_hopfield_bank",
+    "prune_hopfield_bank",
     "update_hopfield_ema",
     "update_hopfield_hybrid",
     "update_hopfield_kalman",
