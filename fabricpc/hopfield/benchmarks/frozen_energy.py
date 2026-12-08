@@ -1,0 +1,678 @@
+"""Paired, frozen-network energy experiments for the benchmark notebooks."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import math
+import subprocess
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass
+from functools import partial
+from pathlib import Path
+from time import perf_counter
+from types import MappingProxyType
+from typing import NamedTuple
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+
+from fabricpc.core.activations import SigmoidActivation, SoftmaxActivation
+from fabricpc.core.energy import CrossEntropyEnergy
+from fabricpc.core.inference import InferenceSGD, gather_inputs, run_inference
+from fabricpc.core.initializers import XavierInitializer, initialize
+from fabricpc.core.scaling import scale_inputs
+from fabricpc.core.topology import Edge
+from fabricpc.core.types import NodeParams
+from fabricpc.graph_assembly import TaskMap, graph
+from fabricpc.graph_initialization import initialize_graph_state, initialize_params
+from fabricpc.hopfield import (
+    initialize_hopfield_ema,
+    initialize_hopfield_hybrid,
+    initialize_hopfield_kalman,
+    initialize_hopfield_momentum,
+    update_hopfield_ema,
+    update_hopfield_hybrid,
+    update_hopfield_kalman,
+    update_hopfield_momentum,
+)
+from fabricpc.nodes import HopfieldLinear, IdentityNode, Linear, StorkeyHopfield
+from fabricpc.training import train
+
+ARMS = ("fabricpc", "ema", "momentum", "kalman", "hybrid", "storkey")
+LAYERS = ("pixels", "hidden1", "hidden2", "class", "graph")
+COMPONENTS = ("pc", "memory", "total")
+HIDDEN = "hidden2"
+STORKEY_BUFFER = "storkey_matrix"
+
+
+@dataclass(frozen=True)
+class BenchmarkConfig:
+    seeds: tuple[int, ...] = (0, 1, 2, 3)
+    pretrain_epochs: int = 20
+    adaptation_epochs: int = 20
+    batch_size: int = 200
+    hidden_widths: tuple[int, int] = (256, 64)
+    infer_steps: int = 20
+    eta_infer: float = 0.05
+    learning_rate: float = 0.001
+    weight_decay: float = 0.1
+    prototypes_per_class: int = 4
+    memory_strength: float = 0.25
+    beta: float = 2.0
+    ema_alpha: float = 0.25
+    gamma: float = 0.5
+    process_noise: float = 0.25
+    noise_floor: float = 1.0
+    initial_uncertainty: float = 1.0
+    storkey_learning_rate: float = 0.001
+    storkey_weight_decay: float = 0.1
+    stability_window: int = 5
+    stability_drift_limit: float = 0.01
+    stability_fluctuation_limit: float = 0.01
+    smoke: bool = False
+
+    def __post_init__(self):
+        if not self.seeds or len(set(self.seeds)) != len(self.seeds):
+            raise ValueError("seeds must be distinct and nonempty.")
+        if not self.smoke and len(self.seeds) < 4:
+            raise ValueError("A full benchmark requires at least four seeds.")
+        if len(self.hidden_widths) != 2 or min(self.hidden_widths) < 1:
+            raise ValueError("hidden_widths must contain two positive widths.")
+        if (
+            min(
+                self.pretrain_epochs,
+                self.adaptation_epochs,
+                self.batch_size,
+                self.infer_steps,
+                self.prototypes_per_class,
+            )
+            < 1
+        ):
+            raise ValueError(
+                "Epochs, batch size, inference steps, and prototypes must be positive."
+            )
+        if self.stability_window < 3:
+            raise ValueError("Use at least three epochs for the stabilization window.")
+
+
+class StorkeyMemoryLinear(Linear):
+    """Reuse the native Storkey computation on an ordinary linear projection."""
+
+    def __init__(self, shape, name, *, hopfield_strength, **options):
+        super().__init__(shape=shape, name=name, **options)
+        self._extra_config = MappingProxyType(
+            {
+                **self._extra_config,
+                "hopfield_strength": hopfield_strength,
+                "enforce_symmetry": True,
+                "zero_diagonal": False,
+            }
+        )
+
+    @staticmethod
+    def predict(params, inputs, state, node_info):
+        # Linear's auxiliary value is the shared projection before activation.
+        _, probe = Linear.predict(params, inputs, state, node_info)
+        key = next(iter(inputs))
+        memory = NodeParams(weights={key: state.buffers[STORKEY_BUFFER]}, biases={})
+        return StorkeyHopfield.predict(memory, {key: probe}, state, node_info)
+
+    @staticmethod
+    def energy(params, inputs, state, aux, node_info):
+        return StorkeyHopfield.energy(params, inputs, state, aux, node_info)
+
+
+class StorkeyMemoryState(NamedTuple):
+    matrix: jax.Array
+    opt_state: optax.OptState
+    version: jax.Array
+
+    def node_buffers(self):
+        return {STORKEY_BUFFER: self.matrix}
+
+
+def build_graph(input_width, classes, config, *, arm="fabricpc"):
+    """Build the same linear graph and select an optional memory at hidden2."""
+    pixels = IdentityNode(shape=(input_width,), name="pixels")
+    hidden1 = Linear(
+        shape=(config.hidden_widths[0],),
+        name="hidden1",
+        activation=SigmoidActivation(),
+        weight_init=XavierInitializer(),
+    )
+    hidden_options = dict(
+        shape=(config.hidden_widths[1],),
+        name=HIDDEN,
+        activation=SigmoidActivation(),
+        weight_init=XavierInitializer(),
+    )
+    if arm == "fabricpc":
+        hidden2 = Linear(**hidden_options)
+    elif arm == "storkey":
+        hidden2 = StorkeyMemoryLinear(
+            **hidden_options, hopfield_strength=config.memory_strength
+        )
+    else:
+        hidden2 = HopfieldLinear(
+            **hidden_options, hopfield_strength=config.memory_strength, beta=config.beta
+        )
+    output = Linear(
+        shape=(classes,),
+        name="class",
+        activation=SoftmaxActivation(),
+        energy=CrossEntropyEnergy(),
+        weight_init=XavierInitializer(),
+    )
+    return graph(
+        nodes=[pixels, hidden1, hidden2, output],
+        edges=[
+            Edge(source=pixels, target=hidden1.slot("in")),
+            Edge(source=hidden1, target=hidden2.slot("in")),
+            Edge(source=hidden2, target=output.slot("in")),
+        ],
+        task_map=TaskMap(x=pixels, y=output),
+        inference=InferenceSGD(
+            eta_infer=config.eta_infer, infer_steps=config.infer_steps
+        ),
+    )
+
+
+def inference_functions(structure):
+    @jax.jit
+    def settle(params, batch, key, buffers):
+        clamps = {"pixels": batch["x"], "class": batch["y"]}
+        initial = initialize_graph_state(
+            structure,
+            batch["x"].shape[0],
+            key,
+            clamps,
+            params=params,
+            node_buffers=buffers,
+        )
+        return run_inference(params, initial, clamps, structure)
+
+    @jax.jit
+    def energies(params, state):
+        rows = []
+        for name in LAYERS[:-1]:
+            info = structure.nodes[name].node_info
+            inputs = scale_inputs(
+                gather_inputs(info, structure, state), info.scaling_config
+            )
+            node_params = params.nodes[name]
+            # The solver caches energies before its final latent update.
+            # Refresh the predictions and energy terms at the actual final latents.
+            refreshed = info.node_class.forward(
+                node_params, inputs, state.nodes[name], info
+            )
+            pc = jnp.mean(Linear.energy(node_params, inputs, refreshed, None, info))
+            total = jnp.mean(refreshed.energy)
+            rows.append(jnp.stack((pc, total - pc, total)))
+        values = jnp.stack(rows)
+        return jnp.concatenate((values, values.sum(axis=0, keepdims=True)))
+
+    return settle, energies
+
+
+def storkey_update(structure, optimizer):
+    info = structure.nodes[HIDDEN].node_info
+
+    @jax.jit
+    def update(memory, params, state):
+        inputs = scale_inputs(
+            gather_inputs(info, structure, state), info.scaling_config
+        )
+        settled = state.nodes[HIDDEN]
+
+        def local_energy(matrix):
+            snapshot = settled._replace(buffers={STORKEY_BUFFER: matrix})
+            result = info.node_class.forward(
+                params.nodes[HIDDEN], inputs, snapshot, info
+            )
+            return jnp.mean(result.energy)
+
+        grad = jax.grad(local_energy)(memory.matrix)
+        updates, opt_state = optimizer.update(grad, memory.opt_state, memory.matrix)
+        matrix = optax.apply_updates(memory.matrix, updates)
+        candidate = StorkeyMemoryState(matrix, opt_state, memory.version + 1)
+        valid = memory.version < jnp.iinfo(jnp.int32).max
+        for leaf in jax.tree_util.tree_leaves(candidate):
+            valid = valid & jnp.all(jnp.isfinite(leaf))
+        return jax.lax.cond(valid, lambda: candidate, lambda: memory)
+
+    return update
+
+
+def initialize_arm(arm, prototypes, config, structure, key):
+    if arm == "fabricpc":
+        return None, None
+    if arm == "storkey":
+        width = config.hidden_widths[1]
+        matrix = initialize(key, (width, width), XavierInitializer())
+        matrix = StorkeyHopfield._prepare_W(
+            matrix, structure.nodes[HIDDEN].node_info.node_config
+        )
+        optimizer = optax.adamw(
+            config.storkey_learning_rate, weight_decay=config.storkey_weight_decay
+        )
+        return StorkeyMemoryState(
+            matrix, optimizer.init(matrix), jnp.zeros((), jnp.int32)
+        ), storkey_update(structure, optimizer)
+
+    noise = dict(process_noise=config.process_noise, noise_floor=config.noise_floor)
+    prior = config.initial_uncertainty
+    if arm == "ema":
+        state = initialize_hopfield_ema(prototypes)
+        update = partial(update_hopfield_ema, alpha=config.ema_alpha)
+    elif arm == "momentum":
+        state = initialize_hopfield_momentum(prototypes)
+        update = partial(update_hopfield_momentum, gamma=config.gamma)
+    elif arm == "kalman":
+        state = initialize_hopfield_kalman(prototypes, initial_uncertainty=prior)
+        update = partial(update_hopfield_kalman, **noise)
+    else:
+        state = initialize_hopfield_hybrid(prototypes, initial_uncertainty=prior)
+        update = partial(update_hopfield_hybrid, gamma=config.gamma, **noise)
+
+    @jax.jit
+    def apply(bank, _params, settled):
+        return update(bank, settled.nodes[HIDDEN].z_latent)
+
+    return state, apply
+
+
+def _select_per_class(labels, count, seed):
+    rng = np.random.default_rng(seed)
+    selected = []
+    for label in range(labels.shape[1]):
+        candidates = np.flatnonzero(labels[:, label] == 1)
+        if len(candidates) < count:
+            raise ValueError(
+                f"Class {label} needs at least {count} initializer examples."
+            )
+        selected.extend(rng.choice(candidates, size=count, replace=False))
+    return np.asarray(selected)
+
+
+def _device_batch(data, indices):
+    x, y = data
+    return jax.block_until_ready(jax.device_put({"x": x[indices], "y": y[indices]}))
+
+
+def _batches(order, size):
+    for start in range(0, len(order), size):
+        yield order[start : start + size]
+
+
+def _batch_sizes(count, size):
+    return {min(count, size), count % size} - {0}
+
+
+class PretrainingBatches:
+    def __init__(self, data, batch_size, seed):
+        self.data = data
+        self.batch_size = batch_size
+        self.rng = np.random.default_rng(seed)
+
+    def __len__(self):
+        return math.ceil(len(self.data[0]) / self.batch_size)
+
+    def __iter__(self):
+        for indices in _batches(
+            self.rng.permutation(len(self.data[0])), self.batch_size
+        ):
+            yield {"x": self.data[0][indices], "y": self.data[1][indices]}
+
+
+def _fingerprint(arrays):
+    digest = hashlib.sha256()
+    for value in arrays:
+        array = np.ascontiguousarray(value)
+        digest.update(repr((array.shape, array.dtype.str)).encode())
+        digest.update(memoryview(array).cast("B"))
+    return digest.hexdigest()
+
+
+def _checkpoint(params, path):
+    leaves, tree = jax.tree_util.tree_flatten(params)
+    arrays = [np.asarray(leaf) for leaf in leaves]
+    names = [
+        jax.tree_util.keystr(key)
+        for key, _ in jax.tree_util.tree_flatten_with_path(params)[0]
+    ]
+    np.savez(path, **dict(zip(names, arrays, strict=True)))
+    with np.load(path, allow_pickle=False) as saved:
+        restored = [jnp.asarray(saved[name]) for name in names]
+    fingerprint = _fingerprint(arrays)
+    if _fingerprint(restored) != fingerprint:
+        raise RuntimeError("The frozen checkpoint changed during serialization.")
+    return tree.unflatten(restored), fingerprint
+
+
+def _timed(fn, *args):
+    started = perf_counter()
+    result = jax.block_until_ready(fn(*args))
+    return result, perf_counter() - started
+
+
+def _write_energy(writer, prefix, values):
+    writer.writerows(
+        (*prefix, layer, component, float(energy))
+        for layer, row in zip(LAYERS, values, strict=True)
+        for component, energy in zip(COMPONENTS, row, strict=True)
+    )
+
+
+def _buffers(memory):
+    return {HIDDEN: memory.node_buffers()} if memory is not None else None
+
+
+def _version(memory):
+    return int(memory.version) if memory is not None else 0
+
+
+def _storage_rows(memory):
+    if memory is None:
+        return [("none", "", "", 0)]
+    return [
+        (jax.tree_util.keystr(path), str(leaf.shape), str(leaf.dtype), leaf.nbytes)
+        for path, leaf in jax.tree_util.tree_flatten_with_path(memory)[0]
+    ]
+
+
+def _probe(params, memory, probe, batch_size, settle, energies, key):
+    total = np.zeros((len(LAYERS), len(COMPONENTS)), dtype=np.float64)
+    for index, indices in enumerate(_batches(np.arange(len(probe[0])), batch_size)):
+        final = settle(
+            params,
+            _device_batch(probe, indices),
+            jax.random.fold_in(key, index),
+            _buffers(memory),
+        )
+        total += np.asarray(energies(params, final), dtype=np.float64) * len(indices)
+    return total / len(probe[0])
+
+
+def stabilization(values, config):
+    """Assess drift and residual fluctuation on the final fixed-probe window."""
+    if len(values) < config.stability_window:
+        return {"status": "insufficient_epochs", "window_epochs": len(values)}
+    recent = np.asarray(values[-config.stability_window :], dtype=np.float64)
+    epoch = np.arange(len(recent), dtype=np.float64)
+    slope, intercept = np.polyfit(epoch, recent, 1)
+    scale = max(float(np.mean(np.abs(recent))), 1e-8)
+    drift = abs(slope) * (len(recent) - 1) / scale
+    fluctuation = (
+        float(np.sqrt(np.mean((recent - (slope * epoch + intercept)) ** 2))) / scale
+    )
+    drifting = drift > config.stability_drift_limit
+    fluctuating = fluctuation > config.stability_fluctuation_limit
+    if drifting and fluctuating:
+        status = "drift_and_fluctuation"
+    elif drifting:
+        status = "drifting"
+    elif fluctuating:
+        status = "fluctuating"
+    else:
+        status = "stabilized"
+    return {
+        "status": status,
+        "window_epochs": len(recent),
+        "slope_per_epoch": float(slope),
+        "relative_window_drift": float(drift),
+        "relative_fluctuation": fluctuation,
+    }
+
+
+def _validate_data(data):
+    x, y = data
+    if (
+        x.ndim != 2
+        or y.ndim != 2
+        or len(x) != len(y)
+        or not len(x)
+        or x.dtype != np.float32
+        or y.dtype != np.float32
+    ):
+        raise ValueError(
+            "Use nonempty float32 flattened images and float32 one-hot targets."
+        )
+    if (
+        not np.isfinite(x).all()
+        or not np.all((y == 0) | (y == 1))
+        or not np.all(y.sum(axis=1) == 1)
+    ):
+        raise ValueError("Images must be finite and targets must be one-hot.")
+
+
+def _run_arm(
+    arm, seed, params, fingerprint, prototypes, train_data, probe, config, logs
+):
+    structure = build_graph(
+        train_data[0].shape[1], train_data[1].shape[1], config, arm=arm
+    )
+    settle, energies = inference_functions(structure)
+    key = jax.random.PRNGKey(seed)
+    memory, update = initialize_arm(
+        arm, prototypes, config, structure, jax.random.fold_in(key, 4)
+    )
+    logs["storage"].writerows((seed, arm, *row) for row in _storage_rows(memory))
+    inference_key = jax.random.fold_in(key, 5)
+    probe_key = jax.random.fold_in(key, 6)
+    training_sizes = _batch_sizes(len(train_data[0]), config.batch_size)
+    probe_sizes = _batch_sizes(len(probe[0]), config.batch_size)
+    infer_warm = update_warm = log_warm = 0.0
+    for size in sorted(training_sizes | probe_sizes):
+        data = train_data if size in training_sizes else probe
+        warm_batch = _device_batch(data, np.arange(size))
+        warm_state, elapsed = _timed(
+            settle, params, warm_batch, inference_key, _buffers(memory)
+        )
+        infer_warm += elapsed
+        _, elapsed = _timed(energies, params, warm_state)
+        log_warm += elapsed
+        if update is not None and size in training_sizes:
+            _, elapsed = _timed(update, memory, params, warm_state)
+            update_warm += elapsed
+    logs["warmup"].writerow((seed, arm, infer_warm, update_warm, log_warm))
+    history = []
+    initial_probe = _probe(
+        params, memory, probe, config.batch_size, settle, energies, probe_key
+    )
+    if not np.isfinite(initial_probe).all():
+        raise FloatingPointError(
+            f"Nonfinite initial probe energy in {arm}, seed {seed}."
+        )
+    _write_energy(logs["epoch"], (seed, arm, "probe", 0, len(probe[0])), initial_probe)
+    for epoch in range(1, config.adaptation_epochs + 1):
+        order = np.random.default_rng([seed, 7, epoch]).permutation(len(train_data[0]))
+        totals = np.zeros((len(LAYERS), len(COMPONENTS)), dtype=np.float64)
+        infer_seconds = update_seconds = logging_seconds = 0.0
+        for batch_index, indices in enumerate(_batches(order, config.batch_size)):
+            batch = _device_batch(train_data, indices)
+            batch_key = jax.random.fold_in(
+                jax.random.fold_in(inference_key, epoch), batch_index
+            )
+            state, elapsed = _timed(settle, params, batch, batch_key, _buffers(memory))
+            infer_seconds += elapsed
+            logging_start = perf_counter()
+            values = np.asarray(energies(params, state), dtype=np.float64)
+            if not np.isfinite(values).all():
+                raise FloatingPointError(
+                    f"Nonfinite energy in {arm}, seed {seed}, epoch {epoch}, batch {batch_index}."
+                )
+            _write_energy(
+                logs["batch"],
+                (seed, arm, epoch, batch_index, len(indices), _version(memory)),
+                values,
+            )
+            totals += values * len(indices)
+            logging_seconds += perf_counter() - logging_start
+            if update is not None:
+                memory, elapsed = _timed(update, memory, params, state)
+                update_seconds += elapsed
+        _write_energy(
+            logs["epoch"],
+            (seed, arm, "training", epoch, len(order)),
+            totals / len(order),
+        )
+        probe_start = perf_counter()
+        measured = _probe(
+            params, memory, probe, config.batch_size, settle, energies, probe_key
+        )
+        probe_seconds = perf_counter() - probe_start
+        if not np.isfinite(measured).all():
+            raise FloatingPointError(
+                f"Nonfinite probe energy in {arm}, seed {seed}, epoch {epoch}."
+            )
+        history.append(measured)
+        _write_energy(
+            logs["epoch"], (seed, arm, "probe", epoch, len(probe[0])), measured
+        )
+        logs["timing"].writerow(
+            (
+                seed,
+                arm,
+                epoch,
+                len(order),
+                infer_seconds,
+                update_seconds,
+                logging_seconds,
+                probe_seconds,
+            )
+        )
+        print(
+            f"Seed {seed} | {arm} | epoch {epoch}/{config.adaptation_epochs} | probe PC {measured[-1, 0]:.6g}",
+            flush=True,
+        )
+    if _fingerprint(jax.tree_util.tree_leaves(params)) != fingerprint:
+        raise RuntimeError(f"Frozen weights or biases changed in {arm} at seed {seed}.")
+    history = np.asarray(history)
+    return [
+        dict(
+            seed=seed,
+            method=arm,
+            layer=layer,
+            component=component,
+            final_energy=float(history[-1, i, j]),
+            first_epoch=config.adaptation_epochs
+            - min(config.stability_window, len(history))
+            + 1,
+            last_epoch=config.adaptation_epochs,
+            **stabilization(history[:, i, j], config),
+        )
+        for i, layer in enumerate(LAYERS)
+        for j, component in enumerate(COMPONENTS)
+    ]
+
+
+def run_benchmark(train_data, probe_data, config, output_dir, *, dataset):
+    """Pretrain and freeze one shared checkpoint per seed, then run all six arms."""
+    _validate_data(train_data)
+    _validate_data(probe_data)
+    if any(
+        train.shape[1] != probe.shape[1]
+        for train, probe in zip(train_data, probe_data, strict=True)
+    ):
+        raise ValueError("Training and probe widths must match.")
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=False)
+    model = build_graph(train_data[0].shape[1], train_data[1].shape[1], config)
+    baseline_settle, _ = inference_functions(model)
+    manifest = dict(
+        dataset=dataset,
+        config=asdict(config),
+        jax_version=jax.__version__,
+        backend=jax.default_backend(),
+        devices=[d.device_kind for d in jax.local_devices()],
+        train_count=len(train_data[0]),
+        probe_count=len(probe_data[0]),
+        train_sha256=_fingerprint(train_data),
+        probe_sha256=_fingerprint(probe_data),
+        revision=subprocess.run(
+            ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False
+        ).stdout.strip(),
+        checkpoints={},
+    )
+    manifest_path = output_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2))
+    columns = {
+        "batch": (
+            "energy_by_batch.csv",
+            "seed method epoch batch samples read_bank_version layer component mean_energy",
+        ),
+        "epoch": (
+            "energy_by_epoch.csv",
+            "seed method phase epoch samples layer component mean_energy",
+        ),
+        "timing": (
+            "timing_by_epoch.csv",
+            "seed method epoch samples inference_s memory_update_s energy_logging_s probe_s",
+        ),
+        "warmup": (
+            "warmup.csv",
+            "seed method inference_s memory_update_s energy_logging_s",
+        ),
+        "storage": ("memory_storage.csv", "seed method field shape dtype bytes"),
+    }
+    summaries = []
+    with ExitStack() as stack:
+        logs, streams = {}, []
+        for name, (filename, header) in columns.items():
+            stream = stack.enter_context((output_dir / filename).open("w", newline=""))
+            streams.append(stream)
+            logs[name] = csv.writer(stream)
+            logs[name].writerow(header.split())
+        for seed in config.seeds:
+            key = jax.random.PRNGKey(seed)
+            print(f"Pretraining shared FabricPC checkpoint for seed {seed}", flush=True)
+            loader = PretrainingBatches(
+                train_data, config.batch_size, np.random.SeedSequence([seed, 1])
+            )
+            trained = train(
+                initialize_params(model, key),
+                model,
+                loader,
+                optax.adamw(config.learning_rate, weight_decay=config.weight_decay),
+                {"num_epochs": config.pretrain_epochs},
+                jax.random.fold_in(key, 2),
+                verbose=False,
+            )
+            checkpoint, fingerprint = _checkpoint(
+                trained.params, output_dir / f"frozen_seed_{seed}.npz"
+            )
+            manifest["checkpoints"][str(seed)] = fingerprint
+            manifest_path.write_text(json.dumps(manifest, indent=2))
+            indices = _select_per_class(
+                train_data[1],
+                config.prototypes_per_class,
+                np.random.SeedSequence([seed, 3]),
+            )
+            initial = baseline_settle(
+                checkpoint,
+                _device_batch(train_data, indices),
+                jax.random.fold_in(key, 8),
+                None,
+            )
+            prototypes = initial.nodes[HIDDEN].z_latent
+            for arm in ARMS:
+                summaries.extend(
+                    _run_arm(
+                        arm,
+                        seed,
+                        checkpoint,
+                        fingerprint,
+                        prototypes,
+                        train_data,
+                        probe_data,
+                        config,
+                        logs,
+                    )
+                )
+                for stream in streams:
+                    stream.flush()
+    return summaries
