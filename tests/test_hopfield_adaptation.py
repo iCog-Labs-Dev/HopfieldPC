@@ -126,17 +126,18 @@ def test_ema_rejects_invalid_rate(alpha):
 
 
 @pytest.mark.parametrize(
-    ("method", "prune"),
+    ("method", "prune", "spawn"),
     [
-        ("ema", False),
-        ("momentum", False),
-        ("kalman", False),
-        ("hybrid", False),
-        pytest.param("hybrid", True, id="hybrid-pruning"),
+        ("ema", False, False),
+        ("momentum", False, False),
+        ("kalman", False, False),
+        ("hybrid", False, False),
+        pytest.param("hybrid", True, False, id="hybrid-pruning"),
+        pytest.param("hybrid", False, True, id="hybrid-spawning"),
     ],
 )
 def test_adaptive_checkpoint_reproduces_the_next_update(
-    tmp_path, monkeypatch, method, prune
+    tmp_path, monkeypatch, method, prune, spawn
 ):
     script = (
         Path(__file__).resolve().parents[1] / "examples" / "hopfield_adaptive_bank.py"
@@ -144,11 +145,15 @@ def test_adaptive_checkpoint_reproduces_the_next_update(
     monkeypatch.syspath_prepend(str(script.parent))
     example = runpy.run_path(str(script))
     directory = tmp_path / "adaptive"
-    result, metrics = example["run_example"](directory, method=method, prune=prune)
+    result, metrics = example["run_example"](
+        directory, method=method, prune=prune, spawn=spawn
+    )
     state_arg = f"hopfield_{method}_state"
     assert math.isfinite(metrics["energy"])
     assert int(getattr(result, state_arg).version) == 2
-    restored = example["restore_checkpoint"](directory, method=method, prune=prune)
+    restored = example["restore_checkpoint"](
+        directory, method=method, prune=prune, spawn=spawn
+    )
     state = restored[state_arg]
     assert int(state.version) == 1
     assert int(state.observation_counts.sum()) == 2
@@ -156,7 +161,7 @@ def test_adaptive_checkpoint_reproduces_the_next_update(
     if method in ("momentum", "hybrid"):
         assert np.any(np.asarray(state.velocity) != 0)
     if method in ("kalman", "hybrid"):
-        initial = example["initial_bank"](method)
+        initial = example["initial_bank"](method, spawn=spawn)
         assert np.any(np.asarray(state.uncertainty) != np.asarray(initial.uncertainty))
     if prune:
         np.testing.assert_array_equal(state.active_mask, [True, False, True])
@@ -164,3 +169,10 @@ def test_adaptive_checkpoint_reproduces_the_next_update(
             restored["hopfield_pruning_state"].low_support_epochs, [1, 0, 1]
         )
         assert int(result.hopfield_hybrid_state.active_mask.sum()) == 1
+    if spawn:
+        np.testing.assert_array_equal(state.active_mask, [True, False, False])
+        assert float(state.uncertainty[0]) == 0.25
+        final = result.hopfield_hybrid_state
+        np.testing.assert_array_equal(final.active_mask, [True, True, False])
+        np.testing.assert_array_equal(final.uncertainty[:2], [0.5, 0.5])
+        np.testing.assert_array_equal(final.velocity[:2], np.zeros((2, 2)))
