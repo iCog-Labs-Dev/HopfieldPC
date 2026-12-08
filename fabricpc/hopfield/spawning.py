@@ -9,11 +9,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ._validation import prepare_inputs, working_dtype
+from ._validation import working_dtype
 from .adaptation import (
     HopfieldHybridState,
     HopfieldKalmanState,
-    _nearest_active_prototypes,
+    _assigned_queries,
     _validate_kalman_scalar,
 )
 
@@ -52,12 +52,8 @@ def _validate_spawning_bank(bank, policy):
 def _spawning_assignments(bank, latents, committed):
     """Read assignments from the same bank snapshot as the batch updater."""
     latents = jax.lax.stop_gradient(latents)
-    queries, prototypes, mask = prepare_inputs(latents, bank.memory, bank.active_mask)
-    valid = jnp.all(jnp.isfinite(queries), axis=1)
-    slots = _nearest_active_prototypes(
-        jnp.where(valid[:, None], queries, 0), prototypes, mask
-    )
-    return latents, jnp.where(valid & committed, slots, -1)
+    _, _, _, slots = _assigned_queries(latents, bank.memory, bank.active_mask)
+    return latents, jnp.where(committed, slots, -1)
 
 
 def _split_children(parent, cluster, split_scale, dtype):
