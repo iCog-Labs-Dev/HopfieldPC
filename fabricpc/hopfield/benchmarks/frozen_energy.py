@@ -157,8 +157,8 @@ class StorkeyMemoryState(NamedTuple):
         return {STORKEY_BUFFER: self.matrix}
 
 
-def build_graph(input_width, classes, config, *, arm="fabricpc"):
-    """Build the same linear graph and select an optional memory at hidden2."""
+def build_graph(input_width, classes, config, *, arm="fabricpc", hidden2=None):
+    """Build the shared linear graph around an optional explicit hidden2 node."""
     pixels = IdentityNode(shape=(input_width,), name="pixels")
     hidden1 = Linear(
         shape=(config.hidden_widths[0],),
@@ -166,22 +166,25 @@ def build_graph(input_width, classes, config, *, arm="fabricpc"):
         activation=SigmoidActivation(),
         weight_init=XavierInitializer(),
     )
-    hidden_options = dict(
-        shape=(config.hidden_widths[1],),
-        name=HIDDEN,
-        activation=SigmoidActivation(),
-        weight_init=XavierInitializer(),
-    )
-    if arm == "fabricpc":
-        hidden2 = Linear(**hidden_options)
-    elif arm == "storkey":
-        hidden2 = StorkeyMemoryLinear(
-            **hidden_options, hopfield_strength=config.memory_strength
+    if hidden2 is None:
+        hidden_options = dict(
+            shape=(config.hidden_widths[1],),
+            name=HIDDEN,
+            activation=SigmoidActivation(),
+            weight_init=XavierInitializer(),
         )
-    else:
-        hidden2 = HopfieldLinear(
-            **hidden_options, hopfield_strength=config.memory_strength, beta=config.beta
-        )
+        if arm == "fabricpc":
+            hidden2 = Linear(**hidden_options)
+        elif arm == "storkey":
+            hidden2 = StorkeyMemoryLinear(
+                **hidden_options, hopfield_strength=config.memory_strength
+            )
+        else:
+            hidden2 = HopfieldLinear(
+                **hidden_options,
+                hopfield_strength=config.memory_strength,
+                beta=config.beta,
+            )
     output = Linear(
         shape=(classes,),
         name="class",
@@ -269,22 +272,26 @@ def storkey_update(structure, optimizer):
     return update
 
 
+def initialize_storkey_memory(config, structure, key):
+    """Initialize the symmetric matrix, optimizer state, and local write."""
+    width = config.hidden_widths[1]
+    matrix = initialize(key, (width, width), XavierInitializer())
+    matrix = StorkeyHopfield._prepare_W(
+        matrix, structure.nodes[HIDDEN].node_info.node_config
+    )
+    optimizer = optax.adamw(
+        config.storkey_learning_rate, weight_decay=config.storkey_weight_decay
+    )
+    return StorkeyMemoryState(
+        matrix, optimizer.init(matrix), jnp.zeros((), jnp.int32)
+    ), storkey_update(structure, optimizer)
+
+
 def initialize_arm(arm, prototypes, config, structure, key):
     if arm == "fabricpc":
         return None, None
     if arm == "storkey":
-        width = config.hidden_widths[1]
-        matrix = initialize(key, (width, width), XavierInitializer())
-        matrix = StorkeyHopfield._prepare_W(
-            matrix, structure.nodes[HIDDEN].node_info.node_config
-        )
-        optimizer = optax.adamw(
-            config.storkey_learning_rate, weight_decay=config.storkey_weight_decay
-        )
-        return StorkeyMemoryState(
-            matrix, optimizer.init(matrix), jnp.zeros((), jnp.int32)
-        ), storkey_update(structure, optimizer)
-
+        return initialize_storkey_memory(config, structure, key)
     noise = dict(process_noise=config.process_noise, noise_floor=config.noise_floor)
     prior = config.initial_uncertainty
     if arm == "ema":
@@ -482,15 +489,21 @@ def _run_arm(
     config,
     logs,
     progress,
+    *,
+    structure=None,
+    initialize_memory=None,
 ):
-    structure = build_graph(
-        train_data[0].shape[1], train_data[1].shape[1], config, arm=arm
-    )
+    if structure is None:
+        structure = build_graph(
+            train_data[0].shape[1], train_data[1].shape[1], config, arm=arm
+        )
     settle, energies = inference_functions(structure)
     key = jax.random.PRNGKey(seed)
-    memory, update = initialize_arm(
-        arm, prototypes, config, structure, jax.random.fold_in(key, 4)
-    )
+    memory_key = jax.random.fold_in(key, 4)
+    if initialize_memory is None:
+        memory, update = initialize_arm(arm, prototypes, config, structure, memory_key)
+    else:
+        memory, update = initialize_memory(prototypes, config, structure, memory_key)
     logs["storage"].writerows((seed, arm, *row) for row in _storage_rows(memory))
     inference_key = jax.random.fold_in(key, 5)
     probe_key = jax.random.fold_in(key, 6)
@@ -700,10 +713,14 @@ def prepare_benchmark(train_data, probe_data, config, output_dir, *, dataset):
     return prepared
 
 
-def run_method(prepared, arm):
-    """Run one method across paired seeds and publish its completed logs."""
+def run_method(prepared, arm, *, structure=None, initialize_memory=None):
+    """Run one method with its default or notebook-defined graph and memory."""
     if arm not in ARMS:
         raise ValueError(f"Unknown benchmark method {arm!r}.")
+    if (structure is None) != (initialize_memory is None):
+        raise ValueError(
+            "Supply both a graph and a memory initializer for a custom method."
+        )
     method_dir = prepared.output_dir / "methods" / arm
     summary_path = method_dir / "stability.json"
     if summary_path.is_file():
@@ -732,6 +749,8 @@ def run_method(prepared, arm):
                         prepared.config,
                         logs,
                         prepared.progress,
+                        structure=structure,
+                        initialize_memory=initialize_memory,
                     )
                 )
                 logs["wall_time"].writerow((seed, arm, perf_counter() - started))
