@@ -9,7 +9,7 @@ import math
 import shutil
 import subprocess
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from itertools import groupby
 from pathlib import Path
@@ -48,9 +48,23 @@ from fabricpc.hopfield import (
     update_hopfield_momentum,
 )
 from fabricpc.nodes import HopfieldLinear, IdentityNode, Linear, StorkeyHopfield
-from fabricpc.training import train
+from fabricpc.training import evaluate, train
 
 ARMS = ("fabricpc", "ema", "momentum", "kalman", "hybrid", "storkey")
+EXPERIMENT_ARMS = ("fabricpc", "fixed", *ARMS[1:])
+MEMORY_SETTINGS = frozenset(
+    {
+        "beta",
+        "memory_strength",
+        "ema_alpha",
+        "gamma",
+        "process_noise",
+        "noise_floor",
+        "initial_uncertainty",
+        "storkey_learning_rate",
+        "storkey_weight_decay",
+    }
+)
 LAYERS = ("pixels", "hidden1", "hidden2", "class", "graph")
 COMPONENTS = ("pc", "memory", "total")
 HIDDEN_LAYERS = ("hidden1", "hidden2")
@@ -91,6 +105,7 @@ LOG_FILES = {
     ),
     "storage": ("memory_storage.csv", "seed method layer field shape dtype bytes"),
     "wall_time": ("wall_time.csv", "seed method wall_s"),
+    "test": ("test_predictions.csv", "seed method samples accuracy cross_entropy"),
 }
 
 
@@ -340,6 +355,8 @@ def initialize_arm(arm, prototypes, config, structure, key, *, layer="hidden2"):
         return None, None
     if arm == "storkey":
         return initialize_storkey_memory(config, structure, key, layer=layer)
+    if arm == "fixed":
+        return initialize_hopfield_ema(prototypes), None
     noise = dict(process_noise=config.process_noise, noise_floor=config.noise_floor)
     prior = config.initial_uncertainty
     if arm == "ema":
@@ -373,6 +390,8 @@ def _initialize_layer_memories(arm, prototypes, config, structure, key, initiali
         memory[layer], update_by_layer[layer] = initialize_layer(
             prototypes[layer], config, structure, layer_key, layer=layer
         )
+    if arm == "fixed":
+        return memory, None
 
     @jax.jit
     def update(memories, params, settled):
@@ -409,6 +428,41 @@ def _batches(order, size):
 
 def _batch_sizes(count, size):
     return {min(count, size), count % size} - {0}
+
+
+def _adaptation_batches(data, config, seed, epoch):
+    order = np.random.default_rng([seed, 7, epoch]).permutation(len(data[0]))
+    inference_key = jax.random.fold_in(jax.random.PRNGKey(seed), 5)
+    epoch_key = jax.random.fold_in(inference_key, epoch)
+    for index, rows in enumerate(_batches(order, config.batch_size)):
+        yield index, len(rows), _device_batch(data, rows), jax.random.fold_in(
+            epoch_key, index
+        )
+
+
+def evaluate_memory(params, structure, memory, data, seed):
+    """Evaluate predictions with input clamps and read-only memory."""
+    x, y = data
+    batches = (
+        {"x": x[indices], "y": y[indices]}
+        for indices in _batches(np.arange(len(x)), 200)
+    )
+    return evaluate(
+        params,
+        structure,
+        batches,
+        {},
+        jax.random.fold_in(jax.random.PRNGKey(seed), 9),
+        node_buffers=_buffers(memory),
+    )
+
+
+def memory_config(config, settings):
+    """Apply per-method settings while preserving the shared checkpoint protocol."""
+    extra = settings.keys() - MEMORY_SETTINGS
+    if extra:
+        raise ValueError(f"Unsupported memory settings: {', '.join(sorted(extra))}.")
+    return replace(config, **settings)
 
 
 class PretrainingBatches:
@@ -688,14 +742,12 @@ def _run_arm(
         )
     _write_energy(logs["epoch"], (seed, arm, "probe", 0, len(probe[0])), initial_probe)
     for epoch in range(1, config.adaptation_epochs + 1):
-        order = np.random.default_rng([seed, 7, epoch]).permutation(len(train_data[0]))
+        samples_per_epoch = len(train_data[0])
         totals = np.zeros((len(LAYERS), len(COMPONENTS)), dtype=np.float64)
         infer_seconds = update_seconds = logging_seconds = 0.0
-        for batch_index, indices in enumerate(_batches(order, config.batch_size)):
-            batch = _device_batch(train_data, indices)
-            batch_key = jax.random.fold_in(
-                jax.random.fold_in(inference_key, epoch), batch_index
-            )
+        for batch_index, samples, batch, batch_key in _adaptation_batches(
+            train_data, config, seed, epoch
+        ):
             state, elapsed = _timed(settle, params, batch, batch_key, _buffers(memory))
             infer_seconds += elapsed
             logging_start = perf_counter()
@@ -704,7 +756,7 @@ def _run_arm(
                 raise FloatingPointError(
                     f"Nonfinite energy in {arm}, seed {seed}, epoch {epoch}, batch {batch_index}."
                 )
-            prefix = (seed, arm, epoch, batch_index, len(indices))
+            prefix = (seed, arm, epoch, batch_index, samples)
             _write_energy(
                 logs["batch"],
                 prefix,
@@ -720,15 +772,15 @@ def _run_arm(
                     ),
                 )
             )
-            totals += values * len(indices)
+            totals += values * samples
             logging_seconds += perf_counter() - logging_start
             if update is not None:
                 memory, elapsed = _timed(update, memory, params, state)
                 update_seconds += elapsed
         _write_energy(
             logs["epoch"],
-            (seed, arm, "training", epoch, len(order)),
-            totals / len(order),
+            (seed, arm, "training", epoch, samples_per_epoch),
+            totals / samples_per_epoch,
         )
         probe_start = perf_counter()
         measured = _probe(
@@ -748,7 +800,7 @@ def _run_arm(
                 seed,
                 arm,
                 epoch,
-                len(order),
+                samples_per_epoch,
                 infer_seconds,
                 update_seconds,
                 logging_seconds,
@@ -757,12 +809,12 @@ def _run_arm(
         )
         progress(
             f"Seed {seed} | {arm} | epoch {epoch}/{config.adaptation_epochs} "
-            f"| train PC {totals[-1, 0] / len(order):.6g} | probe PC {measured[-1, 0]:.6g}"
+            f"| train PC {totals[-1, 0] / samples_per_epoch:.6g} | probe PC {measured[-1, 0]:.6g}"
         )
     if _fingerprint(jax.tree_util.tree_leaves(params)) != fingerprint:
         raise RuntimeError(f"Frozen weights or biases changed in {arm} at seed {seed}.")
     history = np.asarray(history)
-    return [
+    records = [
         dict(
             seed=seed,
             method=arm,
@@ -778,6 +830,7 @@ def _run_arm(
         for i, layer in enumerate(LAYERS)
         for j, component in enumerate(COMPONENTS)
     ]
+    return records, structure, memory
 
 
 class FrozenSeed(NamedTuple):
@@ -913,9 +966,17 @@ def prepare_benchmark(
     return prepared
 
 
-def run_method(prepared, arm, *, structure=None, initialize_memory=None):
+def run_method(
+    prepared,
+    arm,
+    *,
+    structure=None,
+    initialize_memory=None,
+    settings=None,
+    test_data=None,
+):
     """Run one method with its default or notebook-defined graph and per-layer memory."""
-    if arm not in ARMS:
+    if arm not in EXPERIMENT_ARMS:
         raise ValueError(f"Unknown benchmark method {arm!r}.")
     if (structure is None) != (initialize_memory is None):
         raise ValueError(
@@ -923,7 +984,25 @@ def run_method(prepared, arm, *, structure=None, initialize_memory=None):
         )
     method_dir = prepared.output_dir / "methods" / arm
     summary_path = method_dir / "stability.json"
+    if test_data is not None:
+        _validate_data(test_data)
+    settings = dict(settings or {})
+    config = memory_config(prepared.config, settings)
+    identity = {
+        "settings": settings,
+        "test_sha256": _fingerprint(test_data) if test_data is not None else None,
+    }
     if summary_path.is_file():
+        identity_path = method_dir / "settings.json"
+        saved = (
+            json.loads(identity_path.read_text())
+            if identity_path.is_file()
+            else {"settings": {}, "test_sha256": None}
+        )
+        if identity != saved:
+            raise ValueError(
+                f"Completed {arm} run uses different settings or test data."
+            )
         if not (method_dir / BATCH_LAYER_LOG).is_file():
             export_batch_layer_energy(
                 method_dir / "energy_by_batch.csv", method_dir / BATCH_LAYER_LOG
@@ -943,39 +1022,63 @@ def run_method(prepared, arm, *, structure=None, initialize_memory=None):
             for seed, frozen in prepared.frozen.items():
                 prepared.progress(f"Seed {seed} | starting {arm}")
                 started = perf_counter()
-                summaries.extend(
-                    _run_arm(
-                        arm,
-                        seed,
-                        *frozen,
-                        prepared.train_data,
-                        prepared.probe_data,
-                        prepared.config,
-                        logs,
-                        prepared.progress,
-                        structure=structure,
-                        initialize_memory=initialize_memory,
-                    )
+                records, graph_structure, memory = _run_arm(
+                    arm,
+                    seed,
+                    *frozen,
+                    prepared.train_data,
+                    prepared.probe_data,
+                    config,
+                    logs,
+                    prepared.progress,
+                    structure=structure,
+                    initialize_memory=initialize_memory,
                 )
+                summaries.extend(records)
                 logs["wall_time"].writerow((seed, arm, perf_counter() - started))
+                if test_data is not None:
+                    scores = evaluate_memory(
+                        frozen.params, graph_structure, memory, test_data, seed
+                    )
+                    if not all(
+                        math.isfinite(scores[key])
+                        for key in ("accuracy", "cross_entropy")
+                    ):
+                        raise FloatingPointError(
+                            f"Nonfinite test predictions for {arm}, seed {seed}."
+                        )
+                    logs["test"].writerow(
+                        (
+                            seed,
+                            arm,
+                            len(test_data[0]),
+                            scores["accuracy"],
+                            scores["cross_entropy"],
+                        )
+                    )
         (stage / summary_path.name).write_text(json.dumps(summaries, allow_nan=False))
+        (stage / "settings.json").write_text(json.dumps(identity, indent=2))
         stage.rename(method_dir)
     prepared.progress(f"Completed {arm} across {len(prepared.frozen)} seeds")
     return summaries
 
 
-def merge_method_logs(output_dir):
+def merge_method_logs(output_dir, arms=ARMS):
     """Consolidate completed method CSVs for cross-method analysis."""
     output_dir = Path(output_dir)
     methods = output_dir / "methods"
-    missing = [arm for arm in ARMS if not (methods / arm / "stability.json").is_file()]
+    missing = [arm for arm in arms if not (methods / arm / "stability.json").is_file()]
     if missing:
         raise ValueError(
             f"Run the remaining methods before comparing: {', '.join(missing)}"
         )
     for filename, _ in LOG_FILES.values():
+        if filename == "test_predictions.csv" and not all(
+            (methods / arm / filename).is_file() for arm in arms
+        ):
+            continue
         with (output_dir / filename).open("w", newline="") as target:
-            for index, arm in enumerate(ARMS):
+            for index, arm in enumerate(arms):
                 with (methods / arm / filename).open(newline="") as source:
                     if index:
                         next(source)
