@@ -22,7 +22,12 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
-from fabricpc.core.activations import SigmoidActivation, SoftmaxActivation
+from fabricpc.core.activations import (
+    ReLUActivation,
+    SigmoidActivation,
+    SoftmaxActivation,
+    TanhActivation,
+)
 from fabricpc.core.energy import CrossEntropyEnergy
 from fabricpc.core.inference import InferenceSGD, gather_inputs, run_inference
 from fabricpc.core.initializers import XavierInitializer, initialize
@@ -49,6 +54,11 @@ LAYERS = ("pixels", "hidden1", "hidden2", "class", "graph")
 COMPONENTS = ("pc", "memory", "total")
 HIDDEN = "hidden2"
 STORKEY_BUFFER = "storkey_matrix"
+HIDDEN_ACTIVATIONS = {
+    "sigmoid": SigmoidActivation,
+    "tanh": TanhActivation,
+    "relu": ReLUActivation,
+}
 LOG_FILES = {
     "batch": (
         "energy_by_batch.csv",
@@ -96,6 +106,7 @@ class BenchmarkConfig:
     stability_drift_limit: float = 0.01
     stability_fluctuation_limit: float = 0.01
     smoke: bool = False
+    hidden_activation: str = "sigmoid"
 
     def __post_init__(self):
         if not self.seeds or len(set(self.seeds)) != len(self.seeds):
@@ -119,6 +130,8 @@ class BenchmarkConfig:
             )
         if self.stability_window < 3:
             raise ValueError("Use at least three epochs for the stabilization window.")
+        if self.hidden_activation not in HIDDEN_ACTIVATIONS:
+            raise ValueError(f"Unknown hidden activation {self.hidden_activation!r}.")
 
 
 class StorkeyMemoryLinear(Linear):
@@ -163,14 +176,14 @@ def build_graph(input_width, classes, config, *, arm="fabricpc", hidden2=None):
     hidden1 = Linear(
         shape=(config.hidden_widths[0],),
         name="hidden1",
-        activation=SigmoidActivation(),
+        activation=HIDDEN_ACTIVATIONS[config.hidden_activation](),
         weight_init=XavierInitializer(),
     )
     if hidden2 is None:
         hidden_options = dict(
             shape=(config.hidden_widths[1],),
             name=HIDDEN,
-            activation=SigmoidActivation(),
+            activation=HIDDEN_ACTIVATIONS[config.hidden_activation](),
             weight_init=XavierInitializer(),
         )
         if arm == "fabricpc":
@@ -355,6 +368,24 @@ class PretrainingBatches:
             self.rng.permutation(len(self.data[0])), self.batch_size
         ):
             yield {"x": self.data[0][indices], "y": self.data[1][indices]}
+
+
+def train_fabricpc(data, config, structure, seed, *, epochs, epoch_callback=None):
+    """Fit the plain FabricPC checkpoint with the benchmark's paired seed stream."""
+    key = jax.random.PRNGKey(seed)
+    loader = PretrainingBatches(
+        data, config.batch_size, np.random.SeedSequence([seed, 1])
+    )
+    return train(
+        initialize_params(structure, key),
+        structure,
+        loader,
+        optax.adamw(config.learning_rate, weight_decay=config.weight_decay),
+        {"num_epochs": epochs},
+        jax.random.fold_in(key, 2),
+        verbose=False,
+        epoch_callback=epoch_callback,
+    )
 
 
 def _fingerprint(arrays):
@@ -669,9 +700,6 @@ def prepare_benchmark(train_data, probe_data, config, output_dir, *, dataset):
     for seed in config.seeds:
         key = jax.random.PRNGKey(seed)
         prepared.progress(f"Pretraining shared FabricPC checkpoint for seed {seed}")
-        loader = PretrainingBatches(
-            train_data, config.batch_size, np.random.SeedSequence([seed, 1])
-        )
 
         def report_pretraining(ctx):
             prepared.progress(
@@ -679,14 +707,12 @@ def prepare_benchmark(train_data, probe_data, config, output_dir, *, dataset):
                 f"epoch {ctx.epoch_idx + 1}/{config.pretrain_epochs}"
             )
 
-        trained = train(
-            initialize_params(model, key),
+        trained = train_fabricpc(
+            train_data,
+            config,
             model,
-            loader,
-            optax.adamw(config.learning_rate, weight_decay=config.weight_decay),
-            {"num_epochs": config.pretrain_epochs},
-            jax.random.fold_in(key, 2),
-            verbose=False,
+            seed,
+            epochs=config.pretrain_epochs,
             epoch_callback=report_pretraining,
         )
         checkpoint, fingerprint = _checkpoint(
