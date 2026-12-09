@@ -9,8 +9,9 @@ import math
 import shutil
 import subprocess
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import partial
+from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -47,12 +48,34 @@ from fabricpc.hopfield import (
     update_hopfield_momentum,
 )
 from fabricpc.nodes import HopfieldLinear, IdentityNode, Linear, StorkeyHopfield
-from fabricpc.training import train
+from fabricpc.training import evaluate, train
 
 ARMS = ("fabricpc", "ema", "momentum", "kalman", "hybrid", "storkey")
+EXPERIMENT_ARMS = ("fabricpc", "fixed", *ARMS[1:])
+MEMORY_SETTINGS = frozenset(
+    {
+        "beta",
+        "memory_strength",
+        "ema_alpha",
+        "gamma",
+        "process_noise",
+        "noise_floor",
+        "initial_uncertainty",
+        "storkey_learning_rate",
+        "storkey_weight_decay",
+    }
+)
 LAYERS = ("pixels", "hidden1", "hidden2", "class", "graph")
 COMPONENTS = ("pc", "memory", "total")
-HIDDEN = "hidden2"
+HIDDEN_LAYERS = ("hidden1", "hidden2")
+BATCH_LAYER_COLUMNS = {
+    "hidden1": "hidden1_energy",
+    "hidden2": "hidden2_energy",
+    "class": "output_energy",
+    "graph": "total_energy",
+}
+BATCH_KEYS = ("seed", "method", "epoch", "batch", "samples")
+BATCH_LAYER_LOG = "batch_layer_energy.csv"
 STORKEY_BUFFER = "storkey_matrix"
 HIDDEN_ACTIVATIONS = {
     "sigmoid": SigmoidActivation,
@@ -63,6 +86,10 @@ LOG_FILES = {
     "batch": (
         "energy_by_batch.csv",
         "seed method epoch batch samples read_bank_version layer component mean_energy",
+    ),
+    "batch_layers": (
+        BATCH_LAYER_LOG,
+        " ".join((*BATCH_KEYS, *BATCH_LAYER_COLUMNS.values())),
     ),
     "epoch": (
         "energy_by_epoch.csv",
@@ -76,8 +103,9 @@ LOG_FILES = {
         "warmup.csv",
         "seed method inference_s memory_update_s energy_logging_s",
     ),
-    "storage": ("memory_storage.csv", "seed method field shape dtype bytes"),
+    "storage": ("memory_storage.csv", "seed method layer field shape dtype bytes"),
     "wall_time": ("wall_time.csv", "seed method wall_s"),
+    "test": ("test_predictions.csv", "seed method samples accuracy cross_entropy"),
 }
 
 
@@ -107,6 +135,7 @@ class BenchmarkConfig:
     stability_fluctuation_limit: float = 0.01
     smoke: bool = False
     hidden_activation: str = "sigmoid"
+    memory_layers: tuple[str, ...] = HIDDEN_LAYERS
 
     def __post_init__(self):
         if not self.seeds or len(set(self.seeds)) != len(self.seeds):
@@ -132,6 +161,12 @@ class BenchmarkConfig:
             raise ValueError("Use at least three epochs for the stabilization window.")
         if self.hidden_activation not in HIDDEN_ACTIVATIONS:
             raise ValueError(f"Unknown hidden activation {self.hidden_activation!r}.")
+        if not self.memory_layers or len(set(self.memory_layers)) != len(
+            self.memory_layers
+        ):
+            raise ValueError("Specify at least one distinct hidden layer for memory.")
+        if any(layer not in HIDDEN_LAYERS for layer in self.memory_layers):
+            raise ValueError("Associative memory belongs on hidden1 or hidden2.")
 
 
 class StorkeyMemoryLinear(Linear):
@@ -170,37 +205,50 @@ class StorkeyMemoryState(NamedTuple):
         return {STORKEY_BUFFER: self.matrix}
 
 
+def build_hidden_nodes(config, memory_node=Linear, *, weight_init=None):
+    """Construct the configured hidden layers with the supplied memory node."""
+    return {
+        name: (memory_node if name in config.memory_layers else Linear)(
+            shape=(width,),
+            name=name,
+            activation=HIDDEN_ACTIVATIONS[config.hidden_activation](),
+            weight_init=weight_init,
+        )
+        for name, width in zip(HIDDEN_LAYERS, config.hidden_widths, strict=True)
+    }
+
+
 def build_graph(
-    input_width, classes, config, *, arm="fabricpc", hidden2=None, frozen=False
+    input_width,
+    classes,
+    config,
+    *,
+    arm="fabricpc",
+    hidden1=None,
+    hidden2=None,
+    frozen=False,
 ):
     """Build the shared linear graph for pretraining or checkpoint inference."""
     projection_initializer = None if frozen else XavierInitializer()
     pixels = IdentityNode(shape=(input_width,), name="pixels")
-    hidden1 = Linear(
-        shape=(config.hidden_widths[0],),
-        name="hidden1",
-        activation=HIDDEN_ACTIVATIONS[config.hidden_activation](),
-        weight_init=projection_initializer,
-    )
-    if hidden2 is None:
-        hidden_options = dict(
-            shape=(config.hidden_widths[1],),
-            name=HIDDEN,
-            activation=HIDDEN_ACTIVATIONS[config.hidden_activation](),
-            weight_init=projection_initializer,
-        )
+    if hidden1 is None or hidden2 is None:
         if arm == "fabricpc":
-            hidden2 = Linear(**hidden_options)
+            memory_node = Linear
         elif arm == "storkey":
-            hidden2 = StorkeyMemoryLinear(
-                **hidden_options, hopfield_strength=config.memory_strength
+            memory_node = partial(
+                StorkeyMemoryLinear, hopfield_strength=config.memory_strength
             )
         else:
-            hidden2 = HopfieldLinear(
-                **hidden_options,
+            memory_node = partial(
+                HopfieldLinear,
                 hopfield_strength=config.memory_strength,
                 beta=config.beta,
             )
+        hidden = build_hidden_nodes(
+            config, memory_node, weight_init=projection_initializer
+        )
+        hidden1 = hidden["hidden1"] if hidden1 is None else hidden1
+        hidden2 = hidden["hidden2"] if hidden2 is None else hidden2
     output = Linear(
         shape=(classes,),
         name="class",
@@ -259,20 +307,20 @@ def inference_functions(structure):
     return settle, energies
 
 
-def storkey_update(structure, optimizer):
-    info = structure.nodes[HIDDEN].node_info
+def storkey_update(structure, optimizer, *, layer="hidden2"):
+    info = structure.nodes[layer].node_info
 
     @jax.jit
     def update(memory, params, state):
         inputs = scale_inputs(
             gather_inputs(info, structure, state), info.scaling_config
         )
-        settled = state.nodes[HIDDEN]
+        settled = state.nodes[layer]
 
         def local_energy(matrix):
             snapshot = settled._replace(buffers={STORKEY_BUFFER: matrix})
             result = info.node_class.forward(
-                params.nodes[HIDDEN], inputs, snapshot, info
+                params.nodes[layer], inputs, snapshot, info
             )
             return jnp.mean(result.energy)
 
@@ -288,26 +336,27 @@ def storkey_update(structure, optimizer):
     return update
 
 
-def initialize_storkey_memory(config, structure, key):
+def initialize_storkey_memory(config, structure, key, *, layer="hidden2"):
     """Initialize the symmetric matrix, optimizer state, and local write."""
-    width = config.hidden_widths[1]
+    info = structure.nodes[layer].node_info
+    width = info.shape[0]
     matrix = initialize(key, (width, width), XavierInitializer())
-    matrix = StorkeyHopfield._prepare_W(
-        matrix, structure.nodes[HIDDEN].node_info.node_config
-    )
+    matrix = StorkeyHopfield._prepare_W(matrix, info.node_config)
     optimizer = optax.adamw(
         config.storkey_learning_rate, weight_decay=config.storkey_weight_decay
     )
     return StorkeyMemoryState(
         matrix, optimizer.init(matrix), jnp.zeros((), jnp.int32)
-    ), storkey_update(structure, optimizer)
+    ), storkey_update(structure, optimizer, layer=layer)
 
 
-def initialize_arm(arm, prototypes, config, structure, key):
+def initialize_arm(arm, prototypes, config, structure, key, *, layer="hidden2"):
     if arm == "fabricpc":
         return None, None
     if arm == "storkey":
-        return initialize_storkey_memory(config, structure, key)
+        return initialize_storkey_memory(config, structure, key, layer=layer)
+    if arm == "fixed":
+        return initialize_hopfield_ema(prototypes), None
     noise = dict(process_noise=config.process_noise, noise_floor=config.noise_floor)
     prior = config.initial_uncertainty
     if arm == "ema":
@@ -325,9 +374,33 @@ def initialize_arm(arm, prototypes, config, structure, key):
 
     @jax.jit
     def apply(bank, _params, settled):
-        return update(bank, settled.nodes[HIDDEN].z_latent)
+        return update(bank, settled.nodes[layer].z_latent)
 
     return state, apply
+
+
+def _initialize_layer_memories(arm, prototypes, config, structure, key, initializer):
+    if arm == "fabricpc":
+        return {}, None
+    initialize_layer = initializer or partial(initialize_arm, arm)
+    memory, update_by_layer = {}, {}
+    for layer in config.memory_layers:
+        # Preserve the original seeded draw for hidden2 in single-layer reports.
+        layer_key = key if layer == "hidden2" else jax.random.fold_in(key, 1)
+        memory[layer], update_by_layer[layer] = initialize_layer(
+            prototypes[layer], config, structure, layer_key, layer=layer
+        )
+    if arm == "fixed":
+        return memory, None
+
+    @jax.jit
+    def update(memories, params, settled):
+        return {
+            layer: write(memories[layer], params, settled)
+            for layer, write in update_by_layer.items()
+        }
+
+    return memory, update
 
 
 def _select_per_class(labels, count, seed):
@@ -355,6 +428,41 @@ def _batches(order, size):
 
 def _batch_sizes(count, size):
     return {min(count, size), count % size} - {0}
+
+
+def _adaptation_batches(data, config, seed, epoch):
+    order = np.random.default_rng([seed, 7, epoch]).permutation(len(data[0]))
+    inference_key = jax.random.fold_in(jax.random.PRNGKey(seed), 5)
+    epoch_key = jax.random.fold_in(inference_key, epoch)
+    for index, rows in enumerate(_batches(order, config.batch_size)):
+        yield index, len(rows), _device_batch(data, rows), jax.random.fold_in(
+            epoch_key, index
+        )
+
+
+def evaluate_memory(params, structure, memory, data, seed):
+    """Evaluate predictions with input clamps and read-only memory."""
+    x, y = data
+    batches = (
+        {"x": x[indices], "y": y[indices]}
+        for indices in _batches(np.arange(len(x)), 200)
+    )
+    return evaluate(
+        params,
+        structure,
+        batches,
+        {},
+        jax.random.fold_in(jax.random.PRNGKey(seed), 9),
+        node_buffers=_buffers(memory),
+    )
+
+
+def memory_config(config, settings):
+    """Apply per-method settings while preserving the shared checkpoint protocol."""
+    extra = settings.keys() - MEMORY_SETTINGS
+    if extra:
+        raise ValueError(f"Unsupported memory settings: {', '.join(sorted(extra))}.")
+    return replace(config, **settings)
 
 
 class PretrainingBatches:
@@ -400,20 +508,50 @@ def _fingerprint(arrays):
     return digest.hexdigest()
 
 
-def _checkpoint(params, path):
-    leaves, tree = jax.tree_util.tree_flatten(params)
-    arrays = [np.asarray(leaf) for leaf in leaves]
-    names = [
-        jax.tree_util.keystr(key)
-        for key, _ in jax.tree_util.tree_flatten_with_path(params)[0]
-    ]
-    np.savez(path, **dict(zip(names, arrays, strict=True)))
+def _checkpoint_arrays(params):
+    leaves, tree = jax.tree_util.tree_flatten_with_path(params)
+    return {jax.tree_util.keystr(key): np.asarray(value) for key, value in leaves}, tree
+
+
+def _read_checkpoint(path, names, tree, fingerprint):
     with np.load(path, allow_pickle=False) as saved:
+        if set(saved.files) != set(names):
+            raise ValueError(
+                f"Checkpoint parameter names do not match the graph in {path}."
+            )
         restored = [jnp.asarray(saved[name]) for name in names]
-    fingerprint = _fingerprint(arrays)
     if _fingerprint(restored) != fingerprint:
-        raise RuntimeError("The frozen checkpoint changed during serialization.")
-    return tree.unflatten(restored), fingerprint
+        raise RuntimeError(f"Frozen checkpoint fingerprint mismatch in {path}.")
+    return tree.unflatten(restored)
+
+
+def _checkpoint(params, path):
+    arrays, tree = _checkpoint_arrays(params)
+    fingerprint = _fingerprint(arrays.values())
+    with TemporaryDirectory(dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        np.savez(staged, **arrays)
+        restored = _read_checkpoint(staged, arrays, tree, fingerprint)
+        staged.replace(path)
+    return restored, fingerprint
+
+
+def _checkpoint_layout(structure):
+    # Linear node parameter keys are determined by graph edges and use_bias.
+    nodes = {
+        name: NodeParams(
+            weights={edge: 0 for edge in layer.node_info.in_edges},
+            biases=(
+                {"b": 0}
+                if layer.node_info.in_degree
+                and layer.node_info.node_config.get("use_bias", True)
+                else {}
+            ),
+        )
+        for name, layer in structure.nodes.items()
+    }
+    arrays, tree = _checkpoint_arrays(GraphParams(nodes=nodes))
+    return tuple(arrays), tree
 
 
 def _timed(fn, *args):
@@ -422,28 +560,66 @@ def _timed(fn, *args):
     return result, perf_counter() - started
 
 
-def _write_energy(writer, prefix, values):
-    writer.writerows(
-        (*prefix, layer, component, float(energy))
-        for layer, row in zip(LAYERS, values, strict=True)
-        for component, energy in zip(COMPONENTS, row, strict=True)
-    )
+def _write_energy(writer, prefix, values, *, versions=None):
+    for layer, row in zip(LAYERS, values, strict=True):
+        layer_prefix = (
+            (*prefix, versions.get(layer, 0)) if versions is not None else prefix
+        )
+        writer.writerows(
+            (*layer_prefix, layer, component, float(energy))
+            for component, energy in zip(COMPONENTS, row, strict=True)
+        )
+
+
+def export_batch_layer_energy(source, destination):
+    """Recover the one-row-per-batch log from a previously saved long-form CSV."""
+    destination = Path(destination)
+    with TemporaryDirectory(dir=destination.parent) as directory:
+        staged = Path(directory) / destination.name
+        with (
+            Path(source).open(newline="") as stream,
+            staged.open("w", newline="") as target,
+        ):
+            reader = csv.DictReader(stream)
+            writer = csv.writer(target)
+            writer.writerow((*BATCH_KEYS, *BATCH_LAYER_COLUMNS.values()))
+            for batch, rows in groupby(
+                reader, key=lambda row: tuple(row[key] for key in BATCH_KEYS)
+            ):
+                totals = {
+                    row["layer"]: row["mean_energy"]
+                    for row in rows
+                    if row["component"] == "total"
+                }
+                writer.writerow(
+                    (*batch, *(totals[layer] for layer in BATCH_LAYER_COLUMNS))
+                )
+        staged.replace(destination)
 
 
 def _buffers(memory):
-    return {HIDDEN: memory.node_buffers()} if memory is not None else None
+    return {layer: state.node_buffers() for layer, state in memory.items()} or None
 
 
-def _version(memory):
-    return int(memory.version) if memory is not None else 0
+def _read_versions(memory):
+    versions = {layer: int(state.version) for layer, state in memory.items()}
+    versions["graph"] = None if len(versions) > 1 else next(iter(versions.values()), 0)
+    return versions
 
 
 def _storage_rows(memory):
-    if memory is None:
-        return [("none", "", "", 0)]
+    if not memory:
+        return [("none", "none", "", "", 0)]
     return [
-        (jax.tree_util.keystr(path), str(leaf.shape), str(leaf.dtype), leaf.nbytes)
-        for path, leaf in jax.tree_util.tree_flatten_with_path(memory)[0]
+        (
+            layer,
+            jax.tree_util.keystr(path),
+            str(leaf.shape),
+            str(leaf.dtype),
+            leaf.nbytes,
+        )
+        for layer, state in memory.items()
+        for path, leaf in jax.tree_util.tree_flatten_with_path(state)[0]
     ]
 
 
@@ -534,10 +710,9 @@ def _run_arm(
     settle, energies = inference_functions(structure)
     key = jax.random.PRNGKey(seed)
     memory_key = jax.random.fold_in(key, 4)
-    if initialize_memory is None:
-        memory, update = initialize_arm(arm, prototypes, config, structure, memory_key)
-    else:
-        memory, update = initialize_memory(prototypes, config, structure, memory_key)
+    memory, update = _initialize_layer_memories(
+        arm, prototypes, config, structure, memory_key, initialize_memory
+    )
     logs["storage"].writerows((seed, arm, *row) for row in _storage_rows(memory))
     inference_key = jax.random.fold_in(key, 5)
     probe_key = jax.random.fold_in(key, 6)
@@ -567,14 +742,12 @@ def _run_arm(
         )
     _write_energy(logs["epoch"], (seed, arm, "probe", 0, len(probe[0])), initial_probe)
     for epoch in range(1, config.adaptation_epochs + 1):
-        order = np.random.default_rng([seed, 7, epoch]).permutation(len(train_data[0]))
+        samples_per_epoch = len(train_data[0])
         totals = np.zeros((len(LAYERS), len(COMPONENTS)), dtype=np.float64)
         infer_seconds = update_seconds = logging_seconds = 0.0
-        for batch_index, indices in enumerate(_batches(order, config.batch_size)):
-            batch = _device_batch(train_data, indices)
-            batch_key = jax.random.fold_in(
-                jax.random.fold_in(inference_key, epoch), batch_index
-            )
+        for batch_index, samples, batch, batch_key in _adaptation_batches(
+            train_data, config, seed, epoch
+        ):
             state, elapsed = _timed(settle, params, batch, batch_key, _buffers(memory))
             infer_seconds += elapsed
             logging_start = perf_counter()
@@ -583,20 +756,31 @@ def _run_arm(
                 raise FloatingPointError(
                     f"Nonfinite energy in {arm}, seed {seed}, epoch {epoch}, batch {batch_index}."
                 )
+            prefix = (seed, arm, epoch, batch_index, samples)
             _write_energy(
                 logs["batch"],
-                (seed, arm, epoch, batch_index, len(indices), _version(memory)),
+                prefix,
                 values,
+                versions=_read_versions(memory),
             )
-            totals += values * len(indices)
+            logs["batch_layers"].writerow(
+                (
+                    *prefix,
+                    *(
+                        float(values[LAYERS.index(layer), -1])
+                        for layer in BATCH_LAYER_COLUMNS
+                    ),
+                )
+            )
+            totals += values * samples
             logging_seconds += perf_counter() - logging_start
             if update is not None:
                 memory, elapsed = _timed(update, memory, params, state)
                 update_seconds += elapsed
         _write_energy(
             logs["epoch"],
-            (seed, arm, "training", epoch, len(order)),
-            totals / len(order),
+            (seed, arm, "training", epoch, samples_per_epoch),
+            totals / samples_per_epoch,
         )
         probe_start = perf_counter()
         measured = _probe(
@@ -616,7 +800,7 @@ def _run_arm(
                 seed,
                 arm,
                 epoch,
-                len(order),
+                samples_per_epoch,
                 infer_seconds,
                 update_seconds,
                 logging_seconds,
@@ -625,12 +809,12 @@ def _run_arm(
         )
         progress(
             f"Seed {seed} | {arm} | epoch {epoch}/{config.adaptation_epochs} "
-            f"| train PC {totals[-1, 0] / len(order):.6g} | probe PC {measured[-1, 0]:.6g}"
+            f"| train PC {totals[-1, 0] / samples_per_epoch:.6g} | probe PC {measured[-1, 0]:.6g}"
         )
     if _fingerprint(jax.tree_util.tree_leaves(params)) != fingerprint:
         raise RuntimeError(f"Frozen weights or biases changed in {arm} at seed {seed}.")
     history = np.asarray(history)
-    return [
+    records = [
         dict(
             seed=seed,
             method=arm,
@@ -646,12 +830,13 @@ def _run_arm(
         for i, layer in enumerate(LAYERS)
         for j, component in enumerate(COMPONENTS)
     ]
+    return records, structure, memory
 
 
 class FrozenSeed(NamedTuple):
     params: GraphParams
     fingerprint: str
-    prototypes: jax.Array
+    prototypes: dict[str, jax.Array]
 
 
 @dataclass(frozen=True)
@@ -668,7 +853,16 @@ class PreparedBenchmark:
         print(message, flush=True)
 
 
-def prepare_benchmark(train_data, probe_data, config, output_dir, *, dataset):
+def _save_manifest(path, manifest):
+    with TemporaryDirectory(dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        staged.write_text(json.dumps(manifest, indent=2))
+        staged.replace(path)
+
+
+def prepare_benchmark(
+    train_data, probe_data, config, output_dir, *, dataset, reuse=False
+):
     """Pretrain each seed once and freeze checkpoints for independently run methods."""
     _validate_data(train_data)
     _validate_data(probe_data)
@@ -678,8 +872,8 @@ def prepare_benchmark(train_data, probe_data, config, output_dir, *, dataset):
     ):
         raise ValueError("Training and probe widths must match.")
     output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=False)
-    (output_dir / "methods").mkdir()
+    output_dir.mkdir(parents=True, exist_ok=reuse)
+    (output_dir / "methods").mkdir(exist_ok=reuse)
     prepared = PreparedBenchmark(train_data, probe_data, config, output_dir, frozen={})
     model = build_graph(train_data[0].shape[1], train_data[1].shape[1], config)
     baseline_settle, _ = inference_functions(model)
@@ -699,30 +893,58 @@ def prepare_benchmark(train_data, probe_data, config, output_dir, *, dataset):
         checkpoints={},
     )
     manifest_path = output_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2))
+    if manifest_path.exists():
+        saved = json.loads(manifest_path.read_text())
+        identity = (
+            "dataset",
+            "config",
+            "train_sha256",
+            "probe_sha256",
+            "backend",
+            "devices",
+            "jax_version",
+        )
+        normalized = json.loads(json.dumps(manifest))
+        mismatches = [
+            field for field in identity if normalized[field] != saved.get(field)
+        ]
+        if mismatches:
+            raise ValueError(
+                f"Saved benchmark differs in {', '.join(mismatches)}. Choose a fresh output directory."
+            )
+        manifest = saved
+    else:
+        _save_manifest(manifest_path, manifest)
+    checkpoint_names, checkpoint_tree = _checkpoint_layout(model)
     for seed in config.seeds:
         key = jax.random.PRNGKey(seed)
-        prepared.progress(f"Pretraining shared FabricPC checkpoint for seed {seed}")
-
-        def report_pretraining(ctx):
-            prepared.progress(
-                f"Seed {seed} | shared pretraining | "
-                f"epoch {ctx.epoch_idx + 1}/{config.pretrain_epochs}"
+        checkpoint_path = output_dir / f"frozen_seed_{seed}.npz"
+        fingerprint = manifest["checkpoints"].get(str(seed))
+        if fingerprint is not None:
+            checkpoint = _read_checkpoint(
+                checkpoint_path, checkpoint_names, checkpoint_tree, fingerprint
             )
+            prepared.progress(f"Loaded frozen FabricPC checkpoint for seed {seed}")
+        else:
+            prepared.progress(f"Pretraining shared FabricPC checkpoint for seed {seed}")
 
-        trained = train_fabricpc(
-            train_data,
-            config,
-            model,
-            seed,
-            epochs=config.pretrain_epochs,
-            epoch_callback=report_pretraining,
-        )
-        checkpoint, fingerprint = _checkpoint(
-            trained.params, output_dir / f"frozen_seed_{seed}.npz"
-        )
-        manifest["checkpoints"][str(seed)] = fingerprint
-        manifest_path.write_text(json.dumps(manifest, indent=2))
+            def report_pretraining(ctx):
+                prepared.progress(
+                    f"Seed {seed} | shared pretraining | "
+                    f"epoch {ctx.epoch_idx + 1}/{config.pretrain_epochs}"
+                )
+
+            trained = train_fabricpc(
+                train_data,
+                config,
+                model,
+                seed,
+                epochs=config.pretrain_epochs,
+                epoch_callback=report_pretraining,
+            )
+            checkpoint, fingerprint = _checkpoint(trained.params, checkpoint_path)
+            manifest["checkpoints"][str(seed)] = fingerprint
+            _save_manifest(manifest_path, manifest)
         indices = _select_per_class(
             train_data[1],
             config.prototypes_per_class,
@@ -737,14 +959,24 @@ def prepare_benchmark(train_data, probe_data, config, output_dir, *, dataset):
         prepared.frozen[seed] = FrozenSeed(
             checkpoint,
             fingerprint,
-            jax.block_until_ready(initial.nodes[HIDDEN].z_latent),
+            jax.block_until_ready(
+                {layer: initial.nodes[layer].z_latent for layer in config.memory_layers}
+            ),
         )
     return prepared
 
 
-def run_method(prepared, arm, *, structure=None, initialize_memory=None):
-    """Run one method with its default or notebook-defined graph and memory."""
-    if arm not in ARMS:
+def run_method(
+    prepared,
+    arm,
+    *,
+    structure=None,
+    initialize_memory=None,
+    settings=None,
+    test_data=None,
+):
+    """Run one method with its default or notebook-defined graph and per-layer memory."""
+    if arm not in EXPERIMENT_ARMS:
         raise ValueError(f"Unknown benchmark method {arm!r}.")
     if (structure is None) != (initialize_memory is None):
         raise ValueError(
@@ -752,7 +984,29 @@ def run_method(prepared, arm, *, structure=None, initialize_memory=None):
         )
     method_dir = prepared.output_dir / "methods" / arm
     summary_path = method_dir / "stability.json"
+    if test_data is not None:
+        _validate_data(test_data)
+    settings = dict(settings or {})
+    config = memory_config(prepared.config, settings)
+    identity = {
+        "settings": settings,
+        "test_sha256": _fingerprint(test_data) if test_data is not None else None,
+    }
     if summary_path.is_file():
+        identity_path = method_dir / "settings.json"
+        saved = (
+            json.loads(identity_path.read_text())
+            if identity_path.is_file()
+            else {"settings": {}, "test_sha256": None}
+        )
+        if identity != saved:
+            raise ValueError(
+                f"Completed {arm} run uses different settings or test data."
+            )
+        if not (method_dir / BATCH_LAYER_LOG).is_file():
+            export_batch_layer_energy(
+                method_dir / "energy_by_batch.csv", method_dir / BATCH_LAYER_LOG
+            )
         prepared.progress(f"Reusing completed {arm} run")
         return json.loads(summary_path.read_text())
 
@@ -768,39 +1022,63 @@ def run_method(prepared, arm, *, structure=None, initialize_memory=None):
             for seed, frozen in prepared.frozen.items():
                 prepared.progress(f"Seed {seed} | starting {arm}")
                 started = perf_counter()
-                summaries.extend(
-                    _run_arm(
-                        arm,
-                        seed,
-                        *frozen,
-                        prepared.train_data,
-                        prepared.probe_data,
-                        prepared.config,
-                        logs,
-                        prepared.progress,
-                        structure=structure,
-                        initialize_memory=initialize_memory,
-                    )
+                records, graph_structure, memory = _run_arm(
+                    arm,
+                    seed,
+                    *frozen,
+                    prepared.train_data,
+                    prepared.probe_data,
+                    config,
+                    logs,
+                    prepared.progress,
+                    structure=structure,
+                    initialize_memory=initialize_memory,
                 )
+                summaries.extend(records)
                 logs["wall_time"].writerow((seed, arm, perf_counter() - started))
+                if test_data is not None:
+                    scores = evaluate_memory(
+                        frozen.params, graph_structure, memory, test_data, seed
+                    )
+                    if not all(
+                        math.isfinite(scores[key])
+                        for key in ("accuracy", "cross_entropy")
+                    ):
+                        raise FloatingPointError(
+                            f"Nonfinite test predictions for {arm}, seed {seed}."
+                        )
+                    logs["test"].writerow(
+                        (
+                            seed,
+                            arm,
+                            len(test_data[0]),
+                            scores["accuracy"],
+                            scores["cross_entropy"],
+                        )
+                    )
         (stage / summary_path.name).write_text(json.dumps(summaries, allow_nan=False))
+        (stage / "settings.json").write_text(json.dumps(identity, indent=2))
         stage.rename(method_dir)
     prepared.progress(f"Completed {arm} across {len(prepared.frozen)} seeds")
     return summaries
 
 
-def merge_method_logs(output_dir):
+def merge_method_logs(output_dir, arms=ARMS):
     """Consolidate completed method CSVs for cross-method analysis."""
     output_dir = Path(output_dir)
     methods = output_dir / "methods"
-    missing = [arm for arm in ARMS if not (methods / arm / "stability.json").is_file()]
+    missing = [arm for arm in arms if not (methods / arm / "stability.json").is_file()]
     if missing:
         raise ValueError(
             f"Run the remaining methods before comparing: {', '.join(missing)}"
         )
     for filename, _ in LOG_FILES.values():
+        if filename == "test_predictions.csv" and not all(
+            (methods / arm / filename).is_file() for arm in arms
+        ):
+            continue
         with (output_dir / filename).open("w", newline="") as target:
-            for index, arm in enumerate(ARMS):
+            for index, arm in enumerate(arms):
                 with (methods / arm / filename).open(newline="") as source:
                     if index:
                         next(source)
