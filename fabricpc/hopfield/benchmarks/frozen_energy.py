@@ -6,11 +6,13 @@ import csv
 import hashlib
 import json
 import math
+import shutil
 import subprocess
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from types import MappingProxyType
 from typing import NamedTuple
@@ -26,7 +28,7 @@ from fabricpc.core.inference import InferenceSGD, gather_inputs, run_inference
 from fabricpc.core.initializers import XavierInitializer, initialize
 from fabricpc.core.scaling import scale_inputs
 from fabricpc.core.topology import Edge
-from fabricpc.core.types import NodeParams
+from fabricpc.core.types import GraphParams, NodeParams
 from fabricpc.graph_assembly import TaskMap, graph
 from fabricpc.graph_initialization import initialize_graph_state, initialize_params
 from fabricpc.hopfield import (
@@ -47,6 +49,26 @@ LAYERS = ("pixels", "hidden1", "hidden2", "class", "graph")
 COMPONENTS = ("pc", "memory", "total")
 HIDDEN = "hidden2"
 STORKEY_BUFFER = "storkey_matrix"
+LOG_FILES = {
+    "batch": (
+        "energy_by_batch.csv",
+        "seed method epoch batch samples read_bank_version layer component mean_energy",
+    ),
+    "epoch": (
+        "energy_by_epoch.csv",
+        "seed method phase epoch samples layer component mean_energy",
+    ),
+    "timing": (
+        "timing_by_epoch.csv",
+        "seed method epoch samples inference_s memory_update_s energy_logging_s probe_s",
+    ),
+    "warmup": (
+        "warmup.csv",
+        "seed method inference_s memory_update_s energy_logging_s",
+    ),
+    "storage": ("memory_storage.csv", "seed method field shape dtype bytes"),
+    "wall_time": ("wall_time.csv", "seed method wall_s"),
+}
 
 
 @dataclass(frozen=True)
@@ -450,7 +472,16 @@ def _validate_data(data):
 
 
 def _run_arm(
-    arm, seed, params, fingerprint, prototypes, train_data, probe, config, logs
+    arm,
+    seed,
+    params,
+    fingerprint,
+    prototypes,
+    train_data,
+    probe,
+    config,
+    logs,
+    progress,
 ):
     structure = build_graph(
         train_data[0].shape[1], train_data[1].shape[1], config, arm=arm
@@ -545,9 +576,9 @@ def _run_arm(
                 probe_seconds,
             )
         )
-        print(
-            f"Seed {seed} | {arm} | epoch {epoch}/{config.adaptation_epochs} | probe PC {measured[-1, 0]:.6g}",
-            flush=True,
+        progress(
+            f"Seed {seed} | {arm} | epoch {epoch}/{config.adaptation_epochs} "
+            f"| train PC {totals[-1, 0] / len(order):.6g} | probe PC {measured[-1, 0]:.6g}"
         )
     if _fingerprint(jax.tree_util.tree_leaves(params)) != fingerprint:
         raise RuntimeError(f"Frozen weights or biases changed in {arm} at seed {seed}.")
@@ -570,8 +601,28 @@ def _run_arm(
     ]
 
 
-def run_benchmark(train_data, probe_data, config, output_dir, *, dataset):
-    """Pretrain and freeze one shared checkpoint per seed, then run all six arms."""
+class FrozenSeed(NamedTuple):
+    params: GraphParams
+    fingerprint: str
+    prototypes: jax.Array
+
+
+@dataclass(frozen=True)
+class PreparedBenchmark:
+    train_data: tuple[np.ndarray, np.ndarray]
+    probe_data: tuple[np.ndarray, np.ndarray]
+    config: BenchmarkConfig
+    output_dir: Path
+    frozen: dict[int, FrozenSeed]
+
+    def progress(self, message):
+        with (self.output_dir / "progress.log").open("a", encoding="utf-8") as log:
+            log.write(message + "\n")
+        print(message, flush=True)
+
+
+def prepare_benchmark(train_data, probe_data, config, output_dir, *, dataset):
+    """Pretrain each seed once and freeze checkpoints for independently run methods."""
     _validate_data(train_data)
     _validate_data(probe_data)
     if any(
@@ -581,6 +632,8 @@ def run_benchmark(train_data, probe_data, config, output_dir, *, dataset):
         raise ValueError("Training and probe widths must match.")
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=False)
+    (output_dir / "methods").mkdir()
+    prepared = PreparedBenchmark(train_data, probe_data, config, output_dir, frozen={})
     model = build_graph(train_data[0].shape[1], train_data[1].shape[1], config)
     baseline_settle, _ = inference_functions(model)
     manifest = dict(
@@ -600,79 +653,117 @@ def run_benchmark(train_data, probe_data, config, output_dir, *, dataset):
     )
     manifest_path = output_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2))
-    columns = {
-        "batch": (
-            "energy_by_batch.csv",
-            "seed method epoch batch samples read_bank_version layer component mean_energy",
-        ),
-        "epoch": (
-            "energy_by_epoch.csv",
-            "seed method phase epoch samples layer component mean_energy",
-        ),
-        "timing": (
-            "timing_by_epoch.csv",
-            "seed method epoch samples inference_s memory_update_s energy_logging_s probe_s",
-        ),
-        "warmup": (
-            "warmup.csv",
-            "seed method inference_s memory_update_s energy_logging_s",
-        ),
-        "storage": ("memory_storage.csv", "seed method field shape dtype bytes"),
-    }
+    for seed in config.seeds:
+        key = jax.random.PRNGKey(seed)
+        prepared.progress(f"Pretraining shared FabricPC checkpoint for seed {seed}")
+        loader = PretrainingBatches(
+            train_data, config.batch_size, np.random.SeedSequence([seed, 1])
+        )
+
+        def report_pretraining(ctx):
+            prepared.progress(
+                f"Seed {seed} | shared pretraining | "
+                f"epoch {ctx.epoch_idx + 1}/{config.pretrain_epochs}"
+            )
+
+        trained = train(
+            initialize_params(model, key),
+            model,
+            loader,
+            optax.adamw(config.learning_rate, weight_decay=config.weight_decay),
+            {"num_epochs": config.pretrain_epochs},
+            jax.random.fold_in(key, 2),
+            verbose=False,
+            epoch_callback=report_pretraining,
+        )
+        checkpoint, fingerprint = _checkpoint(
+            trained.params, output_dir / f"frozen_seed_{seed}.npz"
+        )
+        manifest["checkpoints"][str(seed)] = fingerprint
+        manifest_path.write_text(json.dumps(manifest, indent=2))
+        indices = _select_per_class(
+            train_data[1],
+            config.prototypes_per_class,
+            np.random.SeedSequence([seed, 3]),
+        )
+        initial = baseline_settle(
+            checkpoint,
+            _device_batch(train_data, indices),
+            jax.random.fold_in(key, 8),
+            None,
+        )
+        prepared.frozen[seed] = FrozenSeed(
+            checkpoint,
+            fingerprint,
+            jax.block_until_ready(initial.nodes[HIDDEN].z_latent),
+        )
+    return prepared
+
+
+def run_method(prepared, arm):
+    """Run one method across paired seeds and publish its completed logs."""
+    if arm not in ARMS:
+        raise ValueError(f"Unknown benchmark method {arm!r}.")
+    method_dir = prepared.output_dir / "methods" / arm
+    summary_path = method_dir / "stability.json"
+    if summary_path.is_file():
+        prepared.progress(f"Reusing completed {arm} run")
+        return json.loads(summary_path.read_text())
+
     summaries = []
-    with ExitStack() as stack:
-        logs, streams = {}, []
-        for name, (filename, header) in columns.items():
-            stream = stack.enter_context((output_dir / filename).open("w", newline=""))
-            streams.append(stream)
-            logs[name] = csv.writer(stream)
-            logs[name].writerow(header.split())
-        for seed in config.seeds:
-            key = jax.random.PRNGKey(seed)
-            print(f"Pretraining shared FabricPC checkpoint for seed {seed}", flush=True)
-            loader = PretrainingBatches(
-                train_data, config.batch_size, np.random.SeedSequence([seed, 1])
-            )
-            trained = train(
-                initialize_params(model, key),
-                model,
-                loader,
-                optax.adamw(config.learning_rate, weight_decay=config.weight_decay),
-                {"num_epochs": config.pretrain_epochs},
-                jax.random.fold_in(key, 2),
-                verbose=False,
-            )
-            checkpoint, fingerprint = _checkpoint(
-                trained.params, output_dir / f"frozen_seed_{seed}.npz"
-            )
-            manifest["checkpoints"][str(seed)] = fingerprint
-            manifest_path.write_text(json.dumps(manifest, indent=2))
-            indices = _select_per_class(
-                train_data[1],
-                config.prototypes_per_class,
-                np.random.SeedSequence([seed, 3]),
-            )
-            initial = baseline_settle(
-                checkpoint,
-                _device_batch(train_data, indices),
-                jax.random.fold_in(key, 8),
-                None,
-            )
-            prototypes = initial.nodes[HIDDEN].z_latent
-            for arm in ARMS:
+    with TemporaryDirectory(dir=method_dir.parent, prefix=f".{arm}-") as directory:
+        stage = Path(directory)
+        with ExitStack() as stack:
+            logs = {}
+            for name, (filename, header) in LOG_FILES.items():
+                stream = stack.enter_context((stage / filename).open("w", newline=""))
+                logs[name] = csv.writer(stream)
+                logs[name].writerow(header.split())
+            for seed, frozen in prepared.frozen.items():
+                prepared.progress(f"Seed {seed} | starting {arm}")
+                started = perf_counter()
                 summaries.extend(
                     _run_arm(
                         arm,
                         seed,
-                        checkpoint,
-                        fingerprint,
-                        prototypes,
-                        train_data,
-                        probe_data,
-                        config,
+                        *frozen,
+                        prepared.train_data,
+                        prepared.probe_data,
+                        prepared.config,
                         logs,
+                        prepared.progress,
                     )
                 )
-                for stream in streams:
-                    stream.flush()
+                logs["wall_time"].writerow((seed, arm, perf_counter() - started))
+        (stage / summary_path.name).write_text(json.dumps(summaries, allow_nan=False))
+        stage.rename(method_dir)
+    prepared.progress(f"Completed {arm} across {len(prepared.frozen)} seeds")
     return summaries
+
+
+def merge_method_logs(output_dir):
+    """Consolidate completed method CSVs for cross-method analysis."""
+    output_dir = Path(output_dir)
+    methods = output_dir / "methods"
+    missing = [arm for arm in ARMS if not (methods / arm / "stability.json").is_file()]
+    if missing:
+        raise ValueError(
+            f"Run the remaining methods before comparing: {', '.join(missing)}"
+        )
+    for filename, _ in LOG_FILES.values():
+        with (output_dir / filename).open("w", newline="") as target:
+            for index, arm in enumerate(ARMS):
+                with (methods / arm / filename).open(newline="") as source:
+                    if index:
+                        next(source)
+                    shutil.copyfileobj(source, target)
+
+
+def run_benchmark(train_data, probe_data, config, output_dir, *, dataset):
+    """Pretrain and freeze once, run all six methods, and consolidate their logs."""
+    prepared = prepare_benchmark(
+        train_data, probe_data, config, output_dir, dataset=dataset
+    )
+    records = [row for arm in ARMS for row in run_method(prepared, arm)]
+    merge_method_logs(prepared.output_dir)
+    return records
