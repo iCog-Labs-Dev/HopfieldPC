@@ -170,21 +170,24 @@ class StorkeyMemoryState(NamedTuple):
         return {STORKEY_BUFFER: self.matrix}
 
 
-def build_graph(input_width, classes, config, *, arm="fabricpc", hidden2=None):
-    """Build the shared linear graph around an optional explicit hidden2 node."""
+def build_graph(
+    input_width, classes, config, *, arm="fabricpc", hidden2=None, frozen=False
+):
+    """Build the shared linear graph for pretraining or checkpoint inference."""
+    projection_initializer = None if frozen else XavierInitializer()
     pixels = IdentityNode(shape=(input_width,), name="pixels")
     hidden1 = Linear(
         shape=(config.hidden_widths[0],),
         name="hidden1",
         activation=HIDDEN_ACTIVATIONS[config.hidden_activation](),
-        weight_init=XavierInitializer(),
+        weight_init=projection_initializer,
     )
     if hidden2 is None:
         hidden_options = dict(
             shape=(config.hidden_widths[1],),
             name=HIDDEN,
             activation=HIDDEN_ACTIVATIONS[config.hidden_activation](),
-            weight_init=XavierInitializer(),
+            weight_init=projection_initializer,
         )
         if arm == "fabricpc":
             hidden2 = Linear(**hidden_options)
@@ -203,7 +206,7 @@ def build_graph(input_width, classes, config, *, arm="fabricpc", hidden2=None):
         name="class",
         activation=SoftmaxActivation(),
         energy=CrossEntropyEnergy(),
-        weight_init=XavierInitializer(),
+        weight_init=projection_initializer,
     )
     return graph(
         nodes=[pixels, hidden1, hidden2, output],
@@ -526,7 +529,7 @@ def _run_arm(
 ):
     if structure is None:
         structure = build_graph(
-            train_data[0].shape[1], train_data[1].shape[1], config, arm=arm
+            train_data[0].shape[1], train_data[1].shape[1], config, arm=arm, frozen=True
         )
     settle, energies = inference_functions(structure)
     key = jax.random.PRNGKey(seed)

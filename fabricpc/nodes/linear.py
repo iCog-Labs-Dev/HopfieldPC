@@ -56,7 +56,7 @@ class Linear(FlattenInputMixin, NodeBase):
         energy: EnergyFunctional = GaussianEnergy(),
         use_bias: bool = True,
         flatten_input: bool = False,
-        weight_init: InitializerBase = KaimingInitializer(),
+        weight_init: Optional[InitializerBase] = KaimingInitializer(),
         latent_init: InitializerBase = NormalInitializer(),
     ):
         """
@@ -67,7 +67,8 @@ class Linear(FlattenInputMixin, NodeBase):
             energy: EnergyFunctional instance (default: GaussianEnergy)
             use_bias: Whether to use bias (default: True)
             flatten_input: If True, flatten all input dims for dense behavior (default: False)
-            weight_init: InitializerBase instance for weights (default: KaimingInitializer)
+            weight_init: Initializer for new weights (default: KaimingInitializer).
+                Use None when the weights must come from a checkpoint.
             latent_init: InitializerBase instance for latent states
         """
         super().__init__(
@@ -129,7 +130,7 @@ class Linear(FlattenInputMixin, NodeBase):
         key: jax.Array,
         node_shape: Tuple[int, ...],
         input_shapes: Dict[str, Tuple[int, ...]],
-        weight_init: InitializerBase,
+        weight_init: Optional[InitializerBase],
         config: Optional[Dict[str, Any]] = None,
     ) -> NodeParams:
         """
@@ -143,8 +144,8 @@ class Linear(FlattenInputMixin, NodeBase):
             key: JAX random key
             node_shape: Output shape of this node (excluding batch dimension)
             input_shapes: Dictionary with EdgeInfo.key -> source shape for that edge
-            weight_init: InitializerBase instance for weight initialization,
-                supplied by the graph builder from the constructor's weight_init
+            weight_init: Initializer from the node constructor. None requires
+                supplying existing weights when the node has incoming edges.
             config: Node configuration with weight_init settings
 
         Returns:
@@ -169,6 +170,8 @@ class Linear(FlattenInputMixin, NodeBase):
                 raise ValueError(
                     f"linear node requires 'in' slot dimension. got edge key {edge_key}"
                 )
+            if weight_init is None:
+                raise ValueError("This Linear node requires checkpoint weights.")
 
             if flatten_input:
                 in_numel = int(np.prod(in_shape))
