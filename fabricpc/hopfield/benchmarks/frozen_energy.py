@@ -11,6 +11,7 @@ import subprocess
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from functools import partial
+from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -53,6 +54,14 @@ ARMS = ("fabricpc", "ema", "momentum", "kalman", "hybrid", "storkey")
 LAYERS = ("pixels", "hidden1", "hidden2", "class", "graph")
 COMPONENTS = ("pc", "memory", "total")
 HIDDEN_LAYERS = ("hidden1", "hidden2")
+BATCH_LAYER_COLUMNS = {
+    "hidden1": "hidden1_energy",
+    "hidden2": "hidden2_energy",
+    "class": "output_energy",
+    "graph": "total_energy",
+}
+BATCH_KEYS = ("seed", "method", "epoch", "batch", "samples")
+BATCH_LAYER_LOG = "batch_layer_energy.csv"
 STORKEY_BUFFER = "storkey_matrix"
 HIDDEN_ACTIVATIONS = {
     "sigmoid": SigmoidActivation,
@@ -63,6 +72,10 @@ LOG_FILES = {
     "batch": (
         "energy_by_batch.csv",
         "seed method epoch batch samples read_bank_version layer component mean_energy",
+    ),
+    "batch_layers": (
+        BATCH_LAYER_LOG,
+        " ".join((*BATCH_KEYS, *BATCH_LAYER_COLUMNS.values())),
     ),
     "epoch": (
         "energy_by_epoch.csv",
@@ -441,20 +454,50 @@ def _fingerprint(arrays):
     return digest.hexdigest()
 
 
-def _checkpoint(params, path):
-    leaves, tree = jax.tree_util.tree_flatten(params)
-    arrays = [np.asarray(leaf) for leaf in leaves]
-    names = [
-        jax.tree_util.keystr(key)
-        for key, _ in jax.tree_util.tree_flatten_with_path(params)[0]
-    ]
-    np.savez(path, **dict(zip(names, arrays, strict=True)))
+def _checkpoint_arrays(params):
+    leaves, tree = jax.tree_util.tree_flatten_with_path(params)
+    return {jax.tree_util.keystr(key): np.asarray(value) for key, value in leaves}, tree
+
+
+def _read_checkpoint(path, names, tree, fingerprint):
     with np.load(path, allow_pickle=False) as saved:
+        if set(saved.files) != set(names):
+            raise ValueError(
+                f"Checkpoint parameter names do not match the graph in {path}."
+            )
         restored = [jnp.asarray(saved[name]) for name in names]
-    fingerprint = _fingerprint(arrays)
     if _fingerprint(restored) != fingerprint:
-        raise RuntimeError("The frozen checkpoint changed during serialization.")
-    return tree.unflatten(restored), fingerprint
+        raise RuntimeError(f"Frozen checkpoint fingerprint mismatch in {path}.")
+    return tree.unflatten(restored)
+
+
+def _checkpoint(params, path):
+    arrays, tree = _checkpoint_arrays(params)
+    fingerprint = _fingerprint(arrays.values())
+    with TemporaryDirectory(dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        np.savez(staged, **arrays)
+        restored = _read_checkpoint(staged, arrays, tree, fingerprint)
+        staged.replace(path)
+    return restored, fingerprint
+
+
+def _checkpoint_layout(structure):
+    # Linear node parameter keys are determined by graph edges and use_bias.
+    nodes = {
+        name: NodeParams(
+            weights={edge: 0 for edge in layer.node_info.in_edges},
+            biases=(
+                {"b": 0}
+                if layer.node_info.in_degree
+                and layer.node_info.node_config.get("use_bias", True)
+                else {}
+            ),
+        )
+        for name, layer in structure.nodes.items()
+    }
+    arrays, tree = _checkpoint_arrays(GraphParams(nodes=nodes))
+    return tuple(arrays), tree
 
 
 def _timed(fn, *args):
@@ -472,6 +515,32 @@ def _write_energy(writer, prefix, values, *, versions=None):
             (*layer_prefix, layer, component, float(energy))
             for component, energy in zip(COMPONENTS, row, strict=True)
         )
+
+
+def export_batch_layer_energy(source, destination):
+    """Recover the one-row-per-batch log from a previously saved long-form CSV."""
+    destination = Path(destination)
+    with TemporaryDirectory(dir=destination.parent) as directory:
+        staged = Path(directory) / destination.name
+        with (
+            Path(source).open(newline="") as stream,
+            staged.open("w", newline="") as target,
+        ):
+            reader = csv.DictReader(stream)
+            writer = csv.writer(target)
+            writer.writerow((*BATCH_KEYS, *BATCH_LAYER_COLUMNS.values()))
+            for batch, rows in groupby(
+                reader, key=lambda row: tuple(row[key] for key in BATCH_KEYS)
+            ):
+                totals = {
+                    row["layer"]: row["mean_energy"]
+                    for row in rows
+                    if row["component"] == "total"
+                }
+                writer.writerow(
+                    (*batch, *(totals[layer] for layer in BATCH_LAYER_COLUMNS))
+                )
+        staged.replace(destination)
 
 
 def _buffers(memory):
@@ -635,11 +704,21 @@ def _run_arm(
                 raise FloatingPointError(
                     f"Nonfinite energy in {arm}, seed {seed}, epoch {epoch}, batch {batch_index}."
                 )
+            prefix = (seed, arm, epoch, batch_index, len(indices))
             _write_energy(
                 logs["batch"],
-                (seed, arm, epoch, batch_index, len(indices)),
+                prefix,
                 values,
                 versions=_read_versions(memory),
+            )
+            logs["batch_layers"].writerow(
+                (
+                    *prefix,
+                    *(
+                        float(values[LAYERS.index(layer), -1])
+                        for layer in BATCH_LAYER_COLUMNS
+                    ),
+                )
             )
             totals += values * len(indices)
             logging_seconds += perf_counter() - logging_start
@@ -721,7 +800,16 @@ class PreparedBenchmark:
         print(message, flush=True)
 
 
-def prepare_benchmark(train_data, probe_data, config, output_dir, *, dataset):
+def _save_manifest(path, manifest):
+    with TemporaryDirectory(dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        staged.write_text(json.dumps(manifest, indent=2))
+        staged.replace(path)
+
+
+def prepare_benchmark(
+    train_data, probe_data, config, output_dir, *, dataset, reuse=False
+):
     """Pretrain each seed once and freeze checkpoints for independently run methods."""
     _validate_data(train_data)
     _validate_data(probe_data)
@@ -731,8 +819,8 @@ def prepare_benchmark(train_data, probe_data, config, output_dir, *, dataset):
     ):
         raise ValueError("Training and probe widths must match.")
     output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=False)
-    (output_dir / "methods").mkdir()
+    output_dir.mkdir(parents=True, exist_ok=reuse)
+    (output_dir / "methods").mkdir(exist_ok=reuse)
     prepared = PreparedBenchmark(train_data, probe_data, config, output_dir, frozen={})
     model = build_graph(train_data[0].shape[1], train_data[1].shape[1], config)
     baseline_settle, _ = inference_functions(model)
@@ -752,30 +840,58 @@ def prepare_benchmark(train_data, probe_data, config, output_dir, *, dataset):
         checkpoints={},
     )
     manifest_path = output_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2))
+    if manifest_path.exists():
+        saved = json.loads(manifest_path.read_text())
+        identity = (
+            "dataset",
+            "config",
+            "train_sha256",
+            "probe_sha256",
+            "backend",
+            "devices",
+            "jax_version",
+        )
+        normalized = json.loads(json.dumps(manifest))
+        mismatches = [
+            field for field in identity if normalized[field] != saved.get(field)
+        ]
+        if mismatches:
+            raise ValueError(
+                f"Saved benchmark differs in {', '.join(mismatches)}. Choose a fresh output directory."
+            )
+        manifest = saved
+    else:
+        _save_manifest(manifest_path, manifest)
+    checkpoint_names, checkpoint_tree = _checkpoint_layout(model)
     for seed in config.seeds:
         key = jax.random.PRNGKey(seed)
-        prepared.progress(f"Pretraining shared FabricPC checkpoint for seed {seed}")
-
-        def report_pretraining(ctx):
-            prepared.progress(
-                f"Seed {seed} | shared pretraining | "
-                f"epoch {ctx.epoch_idx + 1}/{config.pretrain_epochs}"
+        checkpoint_path = output_dir / f"frozen_seed_{seed}.npz"
+        fingerprint = manifest["checkpoints"].get(str(seed))
+        if fingerprint is not None:
+            checkpoint = _read_checkpoint(
+                checkpoint_path, checkpoint_names, checkpoint_tree, fingerprint
             )
+            prepared.progress(f"Loaded frozen FabricPC checkpoint for seed {seed}")
+        else:
+            prepared.progress(f"Pretraining shared FabricPC checkpoint for seed {seed}")
 
-        trained = train_fabricpc(
-            train_data,
-            config,
-            model,
-            seed,
-            epochs=config.pretrain_epochs,
-            epoch_callback=report_pretraining,
-        )
-        checkpoint, fingerprint = _checkpoint(
-            trained.params, output_dir / f"frozen_seed_{seed}.npz"
-        )
-        manifest["checkpoints"][str(seed)] = fingerprint
-        manifest_path.write_text(json.dumps(manifest, indent=2))
+            def report_pretraining(ctx):
+                prepared.progress(
+                    f"Seed {seed} | shared pretraining | "
+                    f"epoch {ctx.epoch_idx + 1}/{config.pretrain_epochs}"
+                )
+
+            trained = train_fabricpc(
+                train_data,
+                config,
+                model,
+                seed,
+                epochs=config.pretrain_epochs,
+                epoch_callback=report_pretraining,
+            )
+            checkpoint, fingerprint = _checkpoint(trained.params, checkpoint_path)
+            manifest["checkpoints"][str(seed)] = fingerprint
+            _save_manifest(manifest_path, manifest)
         indices = _select_per_class(
             train_data[1],
             config.prototypes_per_class,
@@ -808,6 +924,10 @@ def run_method(prepared, arm, *, structure=None, initialize_memory=None):
     method_dir = prepared.output_dir / "methods" / arm
     summary_path = method_dir / "stability.json"
     if summary_path.is_file():
+        if not (method_dir / BATCH_LAYER_LOG).is_file():
+            export_batch_layer_energy(
+                method_dir / "energy_by_batch.csv", method_dir / BATCH_LAYER_LOG
+            )
         prepared.progress(f"Reusing completed {arm} run")
         return json.loads(summary_path.read_text())
 
