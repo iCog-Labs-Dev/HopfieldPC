@@ -24,13 +24,13 @@ from fabricpc.hopfield.benchmarks.frozen_energy import (
 from fabricpc.training import evaluate
 
 FULL_SEARCH = {
-    "batch_size": (100, 200, 400),
-    "learning_rate": (0.0003, 0.001, 0.003),
+    "batch_size": (16, 32, 64),
+    "learning_rate": (0.0001, 0.001, 0.01),
     "eta_infer": (0.025, 0.05, 0.1),
     "hidden_activation": ("sigmoid", "tanh", "relu"),
 }
 SMOKE_SEARCH = {
-    "batch_size": (20, 40),
+    "batch_size": FULL_SEARCH["batch_size"],
     "learning_rate": (0.001,),
     "eta_infer": (0.05,),
     "hidden_activation": ("sigmoid", "tanh", "relu"),
@@ -203,12 +203,10 @@ def tune_fabricpc(train_data, validation_data, config, output_dir):
     candidates = [
         dict(zip(ranges, values, strict=True)) for values in product(*ranges.values())
     ]
-    original = {key: getattr(config, key) for key in ranges}
-    baseline = candidates.index(original) if original in candidates else None
     active = list(range(len(candidates)))
     all_trials = []
     stage_results = []
-    for stage_number, stage in enumerate(stages):
+    for stage in stages:
         measurements = {}
         for candidate in active:
             settings = candidates[candidate]
@@ -266,15 +264,7 @@ def tune_fabricpc(train_data, validation_data, config, output_dir):
                 ],
             }
         )
-        ranked = [row["candidate"] for row in ranking]
-        active = ranked[: stage["keep"]]
-        # Keep the original settings as a paired reference at the final budget.
-        if (
-            stage_number < len(stages) - 1
-            and baseline in ranked
-            and baseline not in active
-        ):
-            active[-1] = baseline
+        active = [row["candidate"] for row in ranking[: stage["keep"]]]
 
     with (output_dir / "tuning_trials.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(all_trials[0]))
