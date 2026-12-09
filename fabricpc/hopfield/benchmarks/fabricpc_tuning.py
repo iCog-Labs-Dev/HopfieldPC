@@ -61,11 +61,14 @@ def tuning_plan(config):
 
 def _study(config, train_data, validation_data):
     ranges, stages = tuning_plan(config)
+    base_config = asdict(config)
+    # Plain FabricPC tuning does not use the placement of associative memory.
+    base_config.pop("memory_layers")
     return json.loads(
         json.dumps(
             {
                 "version": 1,
-                "base_config": asdict(config),
+                "base_config": base_config,
                 "ranges": ranges,
                 "stages": stages,
                 "train_count": len(train_data[0]),

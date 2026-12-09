@@ -52,7 +52,7 @@ from fabricpc.training import train
 ARMS = ("fabricpc", "ema", "momentum", "kalman", "hybrid", "storkey")
 LAYERS = ("pixels", "hidden1", "hidden2", "class", "graph")
 COMPONENTS = ("pc", "memory", "total")
-HIDDEN = "hidden2"
+HIDDEN_LAYERS = ("hidden1", "hidden2")
 STORKEY_BUFFER = "storkey_matrix"
 HIDDEN_ACTIVATIONS = {
     "sigmoid": SigmoidActivation,
@@ -76,7 +76,7 @@ LOG_FILES = {
         "warmup.csv",
         "seed method inference_s memory_update_s energy_logging_s",
     ),
-    "storage": ("memory_storage.csv", "seed method field shape dtype bytes"),
+    "storage": ("memory_storage.csv", "seed method layer field shape dtype bytes"),
     "wall_time": ("wall_time.csv", "seed method wall_s"),
 }
 
@@ -107,6 +107,7 @@ class BenchmarkConfig:
     stability_fluctuation_limit: float = 0.01
     smoke: bool = False
     hidden_activation: str = "sigmoid"
+    memory_layers: tuple[str, ...] = HIDDEN_LAYERS
 
     def __post_init__(self):
         if not self.seeds or len(set(self.seeds)) != len(self.seeds):
@@ -132,6 +133,12 @@ class BenchmarkConfig:
             raise ValueError("Use at least three epochs for the stabilization window.")
         if self.hidden_activation not in HIDDEN_ACTIVATIONS:
             raise ValueError(f"Unknown hidden activation {self.hidden_activation!r}.")
+        if not self.memory_layers or len(set(self.memory_layers)) != len(
+            self.memory_layers
+        ):
+            raise ValueError("Specify at least one distinct hidden layer for memory.")
+        if any(layer not in HIDDEN_LAYERS for layer in self.memory_layers):
+            raise ValueError("Associative memory belongs on hidden1 or hidden2.")
 
 
 class StorkeyMemoryLinear(Linear):
@@ -170,37 +177,50 @@ class StorkeyMemoryState(NamedTuple):
         return {STORKEY_BUFFER: self.matrix}
 
 
+def build_hidden_nodes(config, memory_node=Linear, *, weight_init=None):
+    """Construct the configured hidden layers with the supplied memory node."""
+    return {
+        name: (memory_node if name in config.memory_layers else Linear)(
+            shape=(width,),
+            name=name,
+            activation=HIDDEN_ACTIVATIONS[config.hidden_activation](),
+            weight_init=weight_init,
+        )
+        for name, width in zip(HIDDEN_LAYERS, config.hidden_widths, strict=True)
+    }
+
+
 def build_graph(
-    input_width, classes, config, *, arm="fabricpc", hidden2=None, frozen=False
+    input_width,
+    classes,
+    config,
+    *,
+    arm="fabricpc",
+    hidden1=None,
+    hidden2=None,
+    frozen=False,
 ):
     """Build the shared linear graph for pretraining or checkpoint inference."""
     projection_initializer = None if frozen else XavierInitializer()
     pixels = IdentityNode(shape=(input_width,), name="pixels")
-    hidden1 = Linear(
-        shape=(config.hidden_widths[0],),
-        name="hidden1",
-        activation=HIDDEN_ACTIVATIONS[config.hidden_activation](),
-        weight_init=projection_initializer,
-    )
-    if hidden2 is None:
-        hidden_options = dict(
-            shape=(config.hidden_widths[1],),
-            name=HIDDEN,
-            activation=HIDDEN_ACTIVATIONS[config.hidden_activation](),
-            weight_init=projection_initializer,
-        )
+    if hidden1 is None or hidden2 is None:
         if arm == "fabricpc":
-            hidden2 = Linear(**hidden_options)
+            memory_node = Linear
         elif arm == "storkey":
-            hidden2 = StorkeyMemoryLinear(
-                **hidden_options, hopfield_strength=config.memory_strength
+            memory_node = partial(
+                StorkeyMemoryLinear, hopfield_strength=config.memory_strength
             )
         else:
-            hidden2 = HopfieldLinear(
-                **hidden_options,
+            memory_node = partial(
+                HopfieldLinear,
                 hopfield_strength=config.memory_strength,
                 beta=config.beta,
             )
+        hidden = build_hidden_nodes(
+            config, memory_node, weight_init=projection_initializer
+        )
+        hidden1 = hidden["hidden1"] if hidden1 is None else hidden1
+        hidden2 = hidden["hidden2"] if hidden2 is None else hidden2
     output = Linear(
         shape=(classes,),
         name="class",
@@ -259,20 +279,20 @@ def inference_functions(structure):
     return settle, energies
 
 
-def storkey_update(structure, optimizer):
-    info = structure.nodes[HIDDEN].node_info
+def storkey_update(structure, optimizer, *, layer="hidden2"):
+    info = structure.nodes[layer].node_info
 
     @jax.jit
     def update(memory, params, state):
         inputs = scale_inputs(
             gather_inputs(info, structure, state), info.scaling_config
         )
-        settled = state.nodes[HIDDEN]
+        settled = state.nodes[layer]
 
         def local_energy(matrix):
             snapshot = settled._replace(buffers={STORKEY_BUFFER: matrix})
             result = info.node_class.forward(
-                params.nodes[HIDDEN], inputs, snapshot, info
+                params.nodes[layer], inputs, snapshot, info
             )
             return jnp.mean(result.energy)
 
@@ -288,26 +308,25 @@ def storkey_update(structure, optimizer):
     return update
 
 
-def initialize_storkey_memory(config, structure, key):
+def initialize_storkey_memory(config, structure, key, *, layer="hidden2"):
     """Initialize the symmetric matrix, optimizer state, and local write."""
-    width = config.hidden_widths[1]
+    info = structure.nodes[layer].node_info
+    width = info.shape[0]
     matrix = initialize(key, (width, width), XavierInitializer())
-    matrix = StorkeyHopfield._prepare_W(
-        matrix, structure.nodes[HIDDEN].node_info.node_config
-    )
+    matrix = StorkeyHopfield._prepare_W(matrix, info.node_config)
     optimizer = optax.adamw(
         config.storkey_learning_rate, weight_decay=config.storkey_weight_decay
     )
     return StorkeyMemoryState(
         matrix, optimizer.init(matrix), jnp.zeros((), jnp.int32)
-    ), storkey_update(structure, optimizer)
+    ), storkey_update(structure, optimizer, layer=layer)
 
 
-def initialize_arm(arm, prototypes, config, structure, key):
+def initialize_arm(arm, prototypes, config, structure, key, *, layer="hidden2"):
     if arm == "fabricpc":
         return None, None
     if arm == "storkey":
-        return initialize_storkey_memory(config, structure, key)
+        return initialize_storkey_memory(config, structure, key, layer=layer)
     noise = dict(process_noise=config.process_noise, noise_floor=config.noise_floor)
     prior = config.initial_uncertainty
     if arm == "ema":
@@ -325,9 +344,31 @@ def initialize_arm(arm, prototypes, config, structure, key):
 
     @jax.jit
     def apply(bank, _params, settled):
-        return update(bank, settled.nodes[HIDDEN].z_latent)
+        return update(bank, settled.nodes[layer].z_latent)
 
     return state, apply
+
+
+def _initialize_layer_memories(arm, prototypes, config, structure, key, initializer):
+    if arm == "fabricpc":
+        return {}, None
+    initialize_layer = initializer or partial(initialize_arm, arm)
+    memory, update_by_layer = {}, {}
+    for layer in config.memory_layers:
+        # Preserve the original seeded draw for hidden2 in single-layer reports.
+        layer_key = key if layer == "hidden2" else jax.random.fold_in(key, 1)
+        memory[layer], update_by_layer[layer] = initialize_layer(
+            prototypes[layer], config, structure, layer_key, layer=layer
+        )
+
+    @jax.jit
+    def update(memories, params, settled):
+        return {
+            layer: write(memories[layer], params, settled)
+            for layer, write in update_by_layer.items()
+        }
+
+    return memory, update
 
 
 def _select_per_class(labels, count, seed):
@@ -422,28 +463,40 @@ def _timed(fn, *args):
     return result, perf_counter() - started
 
 
-def _write_energy(writer, prefix, values):
-    writer.writerows(
-        (*prefix, layer, component, float(energy))
-        for layer, row in zip(LAYERS, values, strict=True)
-        for component, energy in zip(COMPONENTS, row, strict=True)
-    )
+def _write_energy(writer, prefix, values, *, versions=None):
+    for layer, row in zip(LAYERS, values, strict=True):
+        layer_prefix = (
+            (*prefix, versions.get(layer, 0)) if versions is not None else prefix
+        )
+        writer.writerows(
+            (*layer_prefix, layer, component, float(energy))
+            for component, energy in zip(COMPONENTS, row, strict=True)
+        )
 
 
 def _buffers(memory):
-    return {HIDDEN: memory.node_buffers()} if memory is not None else None
+    return {layer: state.node_buffers() for layer, state in memory.items()} or None
 
 
-def _version(memory):
-    return int(memory.version) if memory is not None else 0
+def _read_versions(memory):
+    versions = {layer: int(state.version) for layer, state in memory.items()}
+    versions["graph"] = None if len(versions) > 1 else next(iter(versions.values()), 0)
+    return versions
 
 
 def _storage_rows(memory):
-    if memory is None:
-        return [("none", "", "", 0)]
+    if not memory:
+        return [("none", "none", "", "", 0)]
     return [
-        (jax.tree_util.keystr(path), str(leaf.shape), str(leaf.dtype), leaf.nbytes)
-        for path, leaf in jax.tree_util.tree_flatten_with_path(memory)[0]
+        (
+            layer,
+            jax.tree_util.keystr(path),
+            str(leaf.shape),
+            str(leaf.dtype),
+            leaf.nbytes,
+        )
+        for layer, state in memory.items()
+        for path, leaf in jax.tree_util.tree_flatten_with_path(state)[0]
     ]
 
 
@@ -534,10 +587,9 @@ def _run_arm(
     settle, energies = inference_functions(structure)
     key = jax.random.PRNGKey(seed)
     memory_key = jax.random.fold_in(key, 4)
-    if initialize_memory is None:
-        memory, update = initialize_arm(arm, prototypes, config, structure, memory_key)
-    else:
-        memory, update = initialize_memory(prototypes, config, structure, memory_key)
+    memory, update = _initialize_layer_memories(
+        arm, prototypes, config, structure, memory_key, initialize_memory
+    )
     logs["storage"].writerows((seed, arm, *row) for row in _storage_rows(memory))
     inference_key = jax.random.fold_in(key, 5)
     probe_key = jax.random.fold_in(key, 6)
@@ -585,8 +637,9 @@ def _run_arm(
                 )
             _write_energy(
                 logs["batch"],
-                (seed, arm, epoch, batch_index, len(indices), _version(memory)),
+                (seed, arm, epoch, batch_index, len(indices)),
                 values,
+                versions=_read_versions(memory),
             )
             totals += values * len(indices)
             logging_seconds += perf_counter() - logging_start
@@ -651,7 +704,7 @@ def _run_arm(
 class FrozenSeed(NamedTuple):
     params: GraphParams
     fingerprint: str
-    prototypes: jax.Array
+    prototypes: dict[str, jax.Array]
 
 
 @dataclass(frozen=True)
@@ -737,13 +790,15 @@ def prepare_benchmark(train_data, probe_data, config, output_dir, *, dataset):
         prepared.frozen[seed] = FrozenSeed(
             checkpoint,
             fingerprint,
-            jax.block_until_ready(initial.nodes[HIDDEN].z_latent),
+            jax.block_until_ready(
+                {layer: initial.nodes[layer].z_latent for layer in config.memory_layers}
+            ),
         )
     return prepared
 
 
 def run_method(prepared, arm, *, structure=None, initialize_memory=None):
-    """Run one method with its default or notebook-defined graph and memory."""
+    """Run one method with its default or notebook-defined graph and per-layer memory."""
     if arm not in ARMS:
         raise ValueError(f"Unknown benchmark method {arm!r}.")
     if (structure is None) != (initialize_memory is None):
