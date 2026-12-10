@@ -47,7 +47,13 @@ from fabricpc.hopfield import (
     update_hopfield_kalman,
     update_hopfield_momentum,
 )
-from fabricpc.nodes import HopfieldLinear, IdentityNode, Linear, StorkeyHopfield
+from fabricpc.nodes import (
+    HopfieldLinear,
+    IdentityNode,
+    JKUHopfieldLinear,
+    Linear,
+    StorkeyHopfield,
+)
 from fabricpc.training import evaluate, train
 
 ARMS = ("fabricpc", "ema", "momentum", "kalman", "hybrid", "storkey")
@@ -205,6 +211,15 @@ class StorkeyMemoryState(NamedTuple):
         return {STORKEY_BUFFER: self.matrix}
 
 
+class JKUMemoryState(NamedTuple):
+    patterns: jax.Array
+    opt_state: optax.OptState
+    version: jax.Array
+
+    def node_buffers(self):
+        return {}
+
+
 def build_hidden_nodes(config, memory_node=Linear, *, weight_init=None):
     """Construct the configured hidden layers with the supplied memory node."""
     return {
@@ -237,6 +252,13 @@ def build_graph(
         elif arm == "storkey":
             memory_node = partial(
                 StorkeyMemoryLinear, hopfield_strength=config.memory_strength
+            )
+        elif arm == "jku":
+            memory_node = partial(
+                JKUHopfieldLinear,
+                num_patterns=classes * config.prototypes_per_class,
+                hopfield_strength=config.memory_strength,
+                beta=config.beta,
             )
         else:
             memory_node = partial(
@@ -355,6 +377,8 @@ def initialize_arm(arm, prototypes, config, structure, key, *, layer="hidden2"):
         return None, None
     if arm == "storkey":
         return initialize_storkey_memory(config, structure, key, layer=layer)
+    if arm == "jku":
+        return initialize_jku_memory(prototypes, config, structure, layer=layer)
     if arm == "fixed":
         return initialize_hopfield_ema(prototypes), None
     noise = dict(process_noise=config.process_noise, noise_floor=config.noise_floor)
@@ -377,6 +401,36 @@ def initialize_arm(arm, prototypes, config, structure, key, *, layer="hidden2"):
         return update(bank, settled.nodes[layer].z_latent)
 
     return state, apply
+
+
+def initialize_jku_memory(prototypes, config, structure, *, layer):
+    """Train just this layer's lookup patterns with the shared AdamW settings."""
+    info = structure.nodes[layer].node_info
+    optimizer = optax.adamw(config.learning_rate, weight_decay=config.weight_decay)
+
+    def loss(patterns, latents):
+        return jnp.mean(JKUHopfieldLinear.memory_energy(latents, patterns, info))
+
+    def update(memory, _params, settled):
+        grad = jax.grad(loss)(memory.patterns, settled.nodes[layer].z_latent)
+        updates, opt_state = optimizer.update(grad, memory.opt_state, memory.patterns)
+        patterns = optax.apply_updates(memory.patterns, updates)
+        candidate = JKUMemoryState(patterns, opt_state, memory.version + 1)
+        valid = memory.version < jnp.iinfo(jnp.int32).max
+        for leaf in jax.tree_util.tree_leaves(candidate):
+            valid = valid & jnp.all(jnp.isfinite(leaf))
+        return jax.lax.cond(valid, lambda: candidate, lambda: memory)
+
+    return JKUMemoryState(
+        prototypes, optimizer.init(prototypes), jnp.zeros((), jnp.int32)
+    ), update
+
+
+def _bind_jku_patterns(params, memory):
+    nodes = dict(params.nodes)
+    for layer, state in memory.items():
+        nodes[layer] = JKUHopfieldLinear.with_patterns(nodes[layer], state.patterns)
+    return GraphParams(nodes=nodes)
 
 
 def _initialize_layer_memories(arm, prototypes, config, structure, key, initializer):
@@ -713,6 +767,7 @@ def _run_arm(
     memory, update = _initialize_layer_memories(
         arm, prototypes, config, structure, memory_key, initialize_memory
     )
+    read_params = _bind_jku_patterns(params, memory) if arm == "jku" else params
     logs["storage"].writerows((seed, arm, *row) for row in _storage_rows(memory))
     inference_key = jax.random.fold_in(key, 5)
     probe_key = jax.random.fold_in(key, 6)
@@ -723,10 +778,10 @@ def _run_arm(
         data = train_data if size in training_sizes else probe
         warm_batch = _device_batch(data, np.arange(size))
         warm_state, elapsed = _timed(
-            settle, params, warm_batch, inference_key, _buffers(memory)
+            settle, read_params, warm_batch, inference_key, _buffers(memory)
         )
         infer_warm += elapsed
-        _, elapsed = _timed(energies, params, warm_state)
+        _, elapsed = _timed(energies, read_params, warm_state)
         log_warm += elapsed
         if update is not None and size in training_sizes:
             _, elapsed = _timed(update, memory, params, warm_state)
@@ -734,7 +789,7 @@ def _run_arm(
     logs["warmup"].writerow((seed, arm, infer_warm, update_warm, log_warm))
     history = []
     initial_probe = _probe(
-        params, memory, probe, config.batch_size, settle, energies, probe_key
+        read_params, memory, probe, config.batch_size, settle, energies, probe_key
     )
     if not np.isfinite(initial_probe).all():
         raise FloatingPointError(
@@ -748,10 +803,12 @@ def _run_arm(
         for batch_index, samples, batch, batch_key in _adaptation_batches(
             train_data, config, seed, epoch
         ):
-            state, elapsed = _timed(settle, params, batch, batch_key, _buffers(memory))
+            state, elapsed = _timed(
+                settle, read_params, batch, batch_key, _buffers(memory)
+            )
             infer_seconds += elapsed
             logging_start = perf_counter()
-            values = np.asarray(energies(params, state), dtype=np.float64)
+            values = np.asarray(energies(read_params, state), dtype=np.float64)
             if not np.isfinite(values).all():
                 raise FloatingPointError(
                     f"Nonfinite energy in {arm}, seed {seed}, epoch {epoch}, batch {batch_index}."
@@ -777,6 +834,8 @@ def _run_arm(
             if update is not None:
                 memory, elapsed = _timed(update, memory, params, state)
                 update_seconds += elapsed
+                if arm == "jku":
+                    read_params = _bind_jku_patterns(params, memory)
         _write_energy(
             logs["epoch"],
             (seed, arm, "training", epoch, samples_per_epoch),
@@ -784,7 +843,7 @@ def _run_arm(
         )
         probe_start = perf_counter()
         measured = _probe(
-            params, memory, probe, config.batch_size, settle, energies, probe_key
+            read_params, memory, probe, config.batch_size, settle, energies, probe_key
         )
         probe_seconds = perf_counter() - probe_start
         if not np.isfinite(measured).all():
@@ -976,7 +1035,7 @@ def run_method(
     test_data=None,
 ):
     """Run one method with its default or notebook-defined graph and per-layer memory."""
-    if arm not in EXPERIMENT_ARMS:
+    if arm not in (*EXPERIMENT_ARMS, "jku"):
         raise ValueError(f"Unknown benchmark method {arm!r}.")
     if (structure is None) != (initialize_memory is None):
         raise ValueError(
@@ -1037,8 +1096,11 @@ def run_method(
                 summaries.extend(records)
                 logs["wall_time"].writerow((seed, arm, perf_counter() - started))
                 if test_data is not None:
+                    params = frozen.params
+                    if arm == "jku":
+                        params = _bind_jku_patterns(params, memory)
                     scores = evaluate_memory(
-                        frozen.params, graph_structure, memory, test_data, seed
+                        params, graph_structure, memory, test_data, seed
                     )
                     if not all(
                         math.isfinite(scores[key])
