@@ -26,7 +26,7 @@ docstring_parser==0.18.0
 einops==0.8.2
 etils==1.15.0
 executing==2.3.0
--e git+ssh://git@github.com/iCog-Labs-Dev/HopfieldPC.git@4944a452a5924acb456c7d4d9ac79e4a2b5fa5c3#egg=fabricpc
+
 filelock==4.3.3
 flatbuffers==25.12.19
 fonttools==4.69.1
