@@ -307,8 +307,11 @@ class InferenceBase(ABC):
         def body_fn(t, state):
             return cls.inference_step(params, state, clamps, structure, config)
 
-        # Use lax.fori_loop for efficiency
-        state = jax.lax.fori_loop(0, infer_steps, body_fn, state)
+        if config.get("unroll", False):
+            for step in range(infer_steps):
+                state = body_fn(step, state)
+        else:
+            state = jax.lax.fori_loop(0, infer_steps, body_fn, state)
         return cls.finalize_state(params, state, clamps, structure)
 
 
@@ -326,11 +329,13 @@ class InferenceSGD(InferenceBase):
     Args:
         eta_infer: Inference rate (default: 0.1)
         infer_steps: Number of inference iterations (default: 20)
+        unroll: Trace each iteration separately. Useful for short runs on
+            backends with limited support for compiled loops (default: False).
     """
 
-    def __init__(self, eta_infer=0.1, infer_steps=20, latent_decay=0.0):
+    def __init__(self, eta_infer=0.1, infer_steps=20, latent_decay=0.0, *, unroll=False):
         super().__init__(
-            eta_infer=eta_infer, infer_steps=infer_steps, latent_decay=latent_decay
+            eta_infer=eta_infer, infer_steps=infer_steps, latent_decay=latent_decay, unroll=unroll,
         )
 
     @staticmethod
