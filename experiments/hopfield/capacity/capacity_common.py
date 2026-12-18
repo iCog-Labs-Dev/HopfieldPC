@@ -201,7 +201,8 @@ def sweep_arguments(
     if add_arguments is not None:
         add_arguments(parser)
     args = parser.parse_args()
-    sizes = sorted(set(args.sizes or ((8, 40, 80) if args.smoke else SIZES)))
+    full_sizes = (*SIZES, 60, 80) if retrieval_sweep else SIZES
+    sizes = sorted(set(args.sizes or ((8, 40, 80) if args.smoke else full_sizes)))
     betas = sorted(set(args.betas or ((2.0, 20.0) if args.smoke else BETAS)))
     step_counts = (
         sorted(set(args.retrieval_steps))
@@ -297,12 +298,16 @@ def run_sweep(method, variants, args, input_dir, output_dir, *, prepare=None):
                                         args.write_batch_size if writes else 0,
                                         steps,
                                         pc_steps,
-                                        getattr(args, "write_beta", "")
-                                        if writes
-                                        else "",
-                                        getattr(args, "write_retrieval_steps", "")
-                                        if writes
-                                        else "",
+                                        (
+                                            getattr(args, "write_beta", "")
+                                            if writes
+                                            else ""
+                                        ),
+                                        (
+                                            getattr(args, "write_retrieval_steps", "")
+                                            if writes
+                                            else ""
+                                        ),
                                         pool_hash,
                                         probe_hash,
                                     )

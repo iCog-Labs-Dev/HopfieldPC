@@ -223,6 +223,8 @@ retrieval passes at every N, on random patterns and on encoder features.
 Each pass feeds the recalled vector back as the next query. These are
 Hopfield reads. The classifier's PC solver has its own inference budget.
 Use --betas and --retrieval-steps to select a different grid.
+The full JKU sweeps include N = 60 and N = 80 in addition to the matched
+capacity sizes from 16 to 55,000.
 
 Readout tests hidden2 at d = 64. Hidden-state attractor tests hidden1 at
 d = 256 and hidden2 at d = 64 as two layer-level capacity measurements.
@@ -252,3 +254,28 @@ The combined run_capacity.py comparison uses one JKU read pass and fits
 the trained table at each beta. Add
 --smoke to either independent command for a small sweep under
 outputs/hopfield_capacity/fashion_smoke/jku_capacity.
+
+## Plot JKU readout recall at four cosine cutoffs
+
+Run the readout sweep in the run directory containing the Fashion-MNIST
+encoder features and manifest. The command uses the full size grid with
+N = 60 and N = 80, the selected read beta of 2, and one to three read passes.
+
+```bash
+python experiments/hopfield/capacity/jku_readout_capacity.py --sources encoder --betas 2 --retrieval-steps 1 2 3
+```
+
+Open `jku_capacity/readout/hidden2/recall_by_cosine_similarity.html` under
+the run directory. Its four independent charts compare 1, 2, and 3 read
+passes at minimum cosine similarities of 98%, 95%, 90%, and 85%. These
+correspond to maximum cosine distances of 0.02, 0.05, 0.10, and 0.15.
+Recall succeeds when the output has the correct target ID and meets the
+chart's cutoff. Hover over a point for its successful and total query counts.
+
+To regenerate the plots from existing per-query scores, pass the layer's
+output directory to the plotting script. Only the benchmark run measures
+new pattern counts.
+
+```bash
+python experiments/hopfield/capacity/plot_capacity.py --run-dir outputs/hopfield_capacity/fashion_full/jku_capacity/readout/hidden2 --seed 0
+```

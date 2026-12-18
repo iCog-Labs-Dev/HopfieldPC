@@ -13,11 +13,21 @@ from plotly.colors import qualitative
 from plotly.subplots import make_subplots
 
 if __package__:
-    from .capacity_common import DEFAULT_COSINE_TOLERANCE, DEFAULT_ERROR_THRESHOLD
+    from .capacity_common import (
+        DEFAULT_COSINE_TOLERANCE,
+        DEFAULT_ERROR_THRESHOLD,
+        RETRIEVAL_STEPS,
+    )
     from .run_config import run_arguments, run_directory
 else:
-    from capacity_common import DEFAULT_COSINE_TOLERANCE, DEFAULT_ERROR_THRESHOLD
+    from capacity_common import (
+        DEFAULT_COSINE_TOLERANCE,
+        DEFAULT_ERROR_THRESHOLD,
+        RETRIEVAL_STEPS,
+    )
     from run_config import run_arguments, run_directory
+
+RECALL_SIMILARITIES = (98, 95, 90, 85)
 
 
 def _mean(records):
@@ -263,6 +273,102 @@ def _plot_setting(groups, directory, subtitle, threshold, *, sweep_beta):
     figure.write_html(directory / name, include_plotlyjs=True)
 
 
+def plot_recall_similarity(groups, settings, directory):
+    by_pass = {
+        int(passes): sizes
+        for (method, variant, source, beta, passes), sizes in groups.items()
+        if (method, variant, source) == ("jku_readout", "trained", "encoder")
+        and float(beta) == 2.0
+    }
+    if not all(passes in by_pass for passes in RETRIEVAL_STEPS):
+        return
+
+    ns = sorted(by_pass[1])
+    if any(by_pass[passes].keys() != by_pass[1].keys() for passes in RETRIEVAL_STEPS):
+        raise ValueError("Compare JKU retrieval passes on the same pattern counts.")
+
+    tolerances = [(100 - similarity) / 100 for similarity in RECALL_SIMILARITIES]
+    figure = make_subplots(
+        rows=len(tolerances),
+        cols=1,
+        vertical_spacing=0.07,
+        subplot_titles=[
+            f"Similarity ≥ {similarity}% · cosine distance ≤ {tolerance:.2f}"
+            for similarity, tolerance in zip(
+                RECALL_SIMILARITIES, tolerances, strict=True
+            )
+        ],
+    )
+    styles = (
+        ("#176B87", "solid", "circle", 7),
+        ("#9D4C1B", "dash", "diamond-open", 9),
+        ("#7144A1", "dot", "square-open", 11),
+    )
+    for row, tolerance in enumerate(tolerances, start=1):
+        for passes, (color, dash, symbol, size) in zip(
+            RETRIEVAL_STEPS, styles, strict=True
+        ):
+            records = by_pass[passes]
+            counts = [
+                (
+                    sum(
+                        not wrong_id and cosine_error <= tolerance
+                        for _, _, wrong_id, cosine_error in records[n]
+                    ),
+                    len(records[n]),
+                )
+                for n in ns
+            ]
+            label = "1 pass" if passes == 1 else f"{passes} passes"
+            figure.add_trace(
+                go.Scatter(
+                    x=ns,
+                    y=[successful / queries for successful, queries in counts],
+                    mode="lines+markers",
+                    name=label,
+                    legendgroup=label,
+                    showlegend=row == 1,
+                    line={"color": color, "dash": dash},
+                    marker={"color": color, "symbol": symbol, "size": size},
+                    cliponaxis=False,
+                    customdata=counts,
+                    hovertemplate=(
+                        "N=%{x:,}<br>Recall success=%{y:.2%}"
+                        "<br>%{customdata[0]:,} of %{customdata[1]:,} queries"
+                    ),
+                ),
+                row=row,
+                col=1,
+            )
+
+    tick_values = sorted({ns[0], 60, 80, 1_000, 10_000, ns[-1]}.intersection(ns))
+    figure.update_xaxes(
+        type="log",
+        title_text="Stored patterns (N)",
+        tickvals=tick_values,
+        ticktext=[f"{n:,}" for n in tick_values],
+    )
+    figure.update_yaxes(
+        title_text="Recall success", tickformat=".0%", range=[0, 1], fixedrange=True
+    )
+    dimension, noise = settings
+    figure.update_layout(
+        title=(
+            "JKU readout recall by memory size"
+            f"<br><sup>Trained memory · encoder features · read β=2 · d={dimension}"
+            f" · noise={noise} · success requires the correct target ID</sup>"
+        ),
+        height=1400,
+        template="plotly_white",
+        hovermode="x unified",
+        legend={"orientation": "h", "y": 1.075},
+        margin={"t": 158},
+    )
+    figure.write_html(
+        directory / "recall_by_cosine_similarity.html", include_plotlyjs=True
+    )
+
+
 def plot(groups, settings, directory, threshold, cosine_tolerance):
     dimension, noise = settings
     subtitle = f"d={dimension} · noise={noise} · cosine tolerance={cosine_tolerance:g}"
@@ -334,6 +440,7 @@ def plot(groups, settings, directory, threshold, cosine_tolerance):
         figure.write_html(directory / filename, include_plotlyjs=True)
     _plot_setting(groups, directory, subtitle, threshold, sweep_beta=True)
     _plot_setting(groups, directory, subtitle, threshold, sweep_beta=False)
+    plot_recall_similarity(groups, settings, directory)
 
 
 def write_report(
