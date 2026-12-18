@@ -28,6 +28,7 @@ from fabricpc.nodes.transformer_v2 import (
 )
 from fabricpc.nodes.storkey_hopfield import StorkeyHopfield
 from fabricpc.nodes.hopfield_linear import HopfieldLinear
+from fabricpc.nodes.jku_hopfield import JKUHopfieldLinear
 from fabricpc.nodes.skip_connection import SkipConnection
 from fabricpc.nodes.linear_residual import LinearResidual
 from fabricpc.nodes.convolutional import ConvNode
@@ -55,6 +56,7 @@ __all__ = [
     "VocabProjectionNode",
     "StorkeyHopfield",
     "HopfieldLinear",
+    "JKUHopfieldLinear",
     "SkipConnection",
     "LinearResidual",
 ]
