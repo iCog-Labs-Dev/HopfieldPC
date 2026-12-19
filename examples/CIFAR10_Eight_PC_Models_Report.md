@@ -1,6 +1,6 @@
 # Eight predictive coding models on CIFAR-10
 
-[Experiment notebook](FabricPC_JKUPC_vs_EMAPC_vs_StorkeyPC_vs_VanillaPC_CIFAR10.ipynb)
+[Experiment notebook](Checkpointed_CIFAR10.ipynb)
 
 **Momentum PC achieved the highest mean clean accuracy (46.06%). Fixed PC reached 45.78% and trained about 20 seconds faster per run.** The largest gain came from moving from Vanilla PC to Fixed PC (+2.26 percentage points). Updating the prototypes with momentum added another 0.28 points. Under the strongest Gaussian noise, Hybrid PC led at 34.66%, just 0.03 points ahead of EMA PC.
 

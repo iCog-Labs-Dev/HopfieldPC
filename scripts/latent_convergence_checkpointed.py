@@ -1,4 +1,4 @@
-"""Run with python -m scripts.latent_convergence [--epochs 30 --seeds 0 1 2].
+"""Run with python -m scripts.latent_convergence_checkpointed [--epochs 30 --seeds 0 1 2].
 
 Probe the first training batch of each epoch before its update. Replay with
 only the extra energy removed. The replay never updates weights or banks.
