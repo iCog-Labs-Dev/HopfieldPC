@@ -69,7 +69,7 @@ class StorkeyPCOnly(StorkeyHopfield):
     energy = staticmethod(NodeBase.energy)
 
 
-def build(dim, method, off=False):
+def build(dim, method, off=False, *, strength=0.1, budget=20, storkey=StorkeyHopfield):
     def dense(name, width, cls=Linear, **kwargs):
         return cls(name=name, shape=(width,), activation=SigmoidActivation(),
                    weight_init=XavierInitializer(), **kwargs)
@@ -77,9 +77,9 @@ def build(dim, method, off=False):
     x = IdentityNode(shape=(dim,), name="pixels")
     y = Linear(name="output", shape=(10,), activation=SoftmaxActivation(),
                energy=CrossEntropyEnergy(), weight_init=XavierInitializer())
-    strength = 0.0 if off else 0.1
+    strength = 0.0 if off else strength
     if method == "storkey":
-        cls = StorkeyPCOnly if off else StorkeyHopfield
+        cls = StorkeyPCOnly if off else storkey
         last = cls(name="h3", shape=(128,))
     elif method == "vanilla":
         last = dense("h3", 128)
@@ -91,7 +91,7 @@ def build(dim, method, off=False):
     nodes = [x, dense("h1", 256), dense("h2", 128), last, y]
     return graph(nodes=nodes, edges=[Edge(source=a, target=b.slot("in"))
                  for a, b in zip(nodes, nodes[1:])], task_map=TaskMap(x=x, y=y),
-                 inference=InferenceSGD(eta_infer=.05, infer_steps=20))
+                 inference=InferenceSGD(eta_infer=.05, infer_steps=budget))
 
 
 def make_probe(net, control, steps):
@@ -124,11 +124,8 @@ def make_probe(net, control, steps):
     return probe
 
 
-def run(dataset, method, seed, args):
-    loader, dim = DATA[dataset]
-    batches = loader("train", batch_size=200, tensor_format="flat", shuffle=True, seed=42+seed)
-    net = build(dim, method)
-    probe = make_probe(net, None if method == "vanilla" else build(dim, method, True), args.steps)
+def initialize_run(net, method, seed):
+    """Common initialization for the original experiment and both ablations."""
     master = jax.random.PRNGKey(seed)
     init, key, _ = jax.random.split(master, 3)
     params = initialize_params(net, init)
@@ -142,6 +139,15 @@ def run(dataset, method, seed, args):
     elif method == "jku":
         params = GraphParams(nodes={**params.nodes, "h3": JKUHopfieldLinear.with_patterns(params.nodes["h3"], patterns)})
     opt = optax.adamw(.001, weight_decay=.1)
+    return params, key, policy, bank, buffers, opt
+
+
+def run(dataset, method, seed, args):
+    loader, dim = DATA[dataset]
+    batches = loader("train", batch_size=200, tensor_format="flat", shuffle=True, seed=42+seed)
+    net = build(dim, method)
+    probe = make_probe(net, None if method == "vanilla" else build(dim, method, True), args.steps)
+    params, key, policy, bank, buffers, opt = initialize_run(net, method, seed)
     checkpoint = EpochCheckpoint(
         args.out / "checkpoints" / f"{dataset}-{method}-seed{seed}.npz",
         dict(version=1, dataset=dataset, method=method, seed=seed,
