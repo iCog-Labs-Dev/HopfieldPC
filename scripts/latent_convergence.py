@@ -9,11 +9,17 @@ This does not measure accuracy or wall time. A blank step in the CSV means
 the trace did not settle within the probe horizon.
 
 For a short preview use --batches 20 --out outputs/latent_preview.
+Rerun with the same --out to resume. Use a new directory for fresh runs.
 The .npy arrays retain per-step measurements in the axis order in report().
 """
 import argparse
 import csv
+import sys
 from pathlib import Path
+
+# Direct execution puts scripts/ ahead of the checkout on the import path.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import jax
 import jax.numpy as jnp
@@ -21,6 +27,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import optax
 
+from fabricpc.utils.experiment_checkpoint import EpochCheckpoint
 from fabricpc.training import trainer
 from fabricpc.nodes.base import NodeBase
 from fabricpc.utils.data.dataloader import Cifar10Loader, FashionMnistLoader
@@ -135,10 +142,16 @@ def run(dataset, method, seed, args):
     elif method == "jku":
         params = GraphParams(nodes={**params.nodes, "h3": JKUHopfieldLinear.with_patterns(params.nodes["h3"], patterns)})
     opt = optax.adamw(.001, weight_decay=.1)
-    state = opt.init(params)
+    checkpoint = EpochCheckpoint(
+        args.out / "checkpoints" / f"{dataset}-{method}-seed{seed}.npz",
+        dict(version=1, dataset=dataset, method=method, seed=seed,
+             steps=args.steps, batches=args.batches))
+    params, state, bank = checkpoint.restore(
+        (params, opt.init(params), bank), args.epochs, batches, traces=True)
+    yield from checkpoint.history
     step = trainer._make_step(net, opt, algorithm="pc", with_state=False,
                               donate=False, bank_policy=policy)
-    for epoch in range(args.epochs):
+    for epoch in range(len(checkpoint.history), args.epochs):
         for i, raw in enumerate(batches):
             batch = trainer.convert_batch(raw)
             rng = jax.random.fold_in(jax.random.fold_in(key, epoch), i)
@@ -147,14 +160,15 @@ def run(dataset, method, seed, args):
                 values = np.asarray(probe(params, batch, rng, buf))
                 if not np.isfinite(values).all():
                     raise ValueError(f"Nonfinite trace: {dataset} {method} {epoch}")
-                yield values
             params, state, _, *extra = step(params, state, batch, rng,
                                              node_buffers=buffers, bank_state=bank)
             if extra:
                 bank, = extra
             if args.batches and i + 1 >= args.batches:
                 break
-    jax.block_until_ready(params)
+        checkpoint.history.append(values)
+        checkpoint.save((params, state, bank), args.epochs, traces=True)
+        yield values
 
 
 def main():
