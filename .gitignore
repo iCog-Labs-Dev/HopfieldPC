@@ -86,7 +86,7 @@ nbproject/
 
 # Misc
 *.egg-info
-*.zip
+# *.zip
 *.tar.gz
 *.jsonl
 
