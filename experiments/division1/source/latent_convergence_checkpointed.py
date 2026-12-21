@@ -17,9 +17,9 @@ import csv
 import sys
 from pathlib import Path
 
-# Direct execution puts scripts/ ahead of the checkout on the import path.
+# Direct execution puts source/ ahead of the checkout on the import path.
 if not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 import jax
 import jax.numpy as jnp

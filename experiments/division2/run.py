@@ -2,8 +2,13 @@
 
 import argparse
 import json
+import sys
 from itertools import islice
 from pathlib import Path
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    __package__ = "experiments.division2"
 
 import jax
 import jax.numpy as jnp
