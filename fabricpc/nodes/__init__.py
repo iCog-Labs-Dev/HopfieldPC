@@ -28,6 +28,7 @@ from fabricpc.nodes.transformer_v2 import (
 )
 from fabricpc.nodes.storkey_hopfield import StorkeyHopfield
 from fabricpc.nodes.hopfield_linear import HopfieldLinear
+from fabricpc.nodes.hopfield_read import HopfieldRead, insert_hopfield_read
 from fabricpc.nodes.jku_hopfield import JKUHopfieldLinear
 from fabricpc.nodes.skip_connection import SkipConnection
 from fabricpc.nodes.linear_residual import LinearResidual
@@ -56,6 +57,8 @@ __all__ = [
     "VocabProjectionNode",
     "StorkeyHopfield",
     "HopfieldLinear",
+    "HopfieldRead",
+    "insert_hopfield_read",
     "JKUHopfieldLinear",
     "SkipConnection",
     "LinearResidual",

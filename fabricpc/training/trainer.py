@@ -90,6 +90,7 @@ from fabricpc.hopfield.adaptation import (
     update_hopfield_kalman,
     update_hopfield_momentum,
 )
+from fabricpc.hopfield.dynamic import HopfieldDynamicConfig, HopfieldDynamicState
 from fabricpc.hopfield.pruning import (
     HopfieldPruningConfig,
     HopfieldPruningState,
@@ -193,6 +194,17 @@ class PruningTrainResult(NamedTuple):
     hopfield_hybrid_state: HopfieldHybridState | None = None
 
 
+class DynamicTrainResult(NamedTuple):
+    """Training result with every dynamic bank that observed the run."""
+
+    params: GraphParams
+    opt_state: optax.OptState
+    step: int
+    iter_results: list
+    epoch_results: list
+    hopfield_dynamic_state: Dict[str, HopfieldDynamicState]
+
+
 class EpochContext(NamedTuple):
     """Context passed to ``epoch_callback`` at the end of each epoch.
 
@@ -226,6 +238,7 @@ class EpochContext(NamedTuple):
     hopfield_kalman_state: HopfieldKalmanState | None = None
     hopfield_hybrid_state: HopfieldHybridState | None = None
     hopfield_pruning_state: HopfieldPruningState | None = None
+    hopfield_dynamic_state: Dict[str, HopfieldDynamicState] | None = None
 
 
 class IterContext(NamedTuple):
@@ -275,6 +288,7 @@ class IterContext(NamedTuple):
     hopfield_kalman_state: HopfieldKalmanState | None = None
     hopfield_hybrid_state: HopfieldHybridState | None = None
     hopfield_pruning_state: HopfieldPruningState | None = None
+    hopfield_dynamic_state: Dict[str, HopfieldDynamicState] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -744,6 +758,9 @@ def train(
     hopfield_pruning: HopfieldPruningConfig | None = None,
     hopfield_pruning_state: HopfieldPruningState | None = None,
     hopfield_spawning: HopfieldSpawningConfig | None = None,
+    hopfield_dynamic: Dict[str, HopfieldDynamicConfig] | None = None,
+    hopfield_dynamic_state: Dict[str, HopfieldDynamicState] | None = None,
+    hopfield_dynamic_loader: Any = None,
 ) -> (
     TrainResult
     | AdaptiveTrainResult
@@ -751,6 +768,7 @@ def train(
     | KalmanTrainResult
     | HybridTrainResult
     | PruningTrainResult
+    | DynamicTrainResult
 ):
     """Train a FabricPC graph with PC or backprop.
 
@@ -818,6 +836,15 @@ def train(
         hopfield_spawning: Optional epoch-end prototype splits for Kalman or
             hybrid banks. Retains accepted settled latents on the host for the
             current full epoch. When both policies are enabled, pruning runs first.
+        hopfield_dynamic: Optional dynamic banks by name. They observe the run
+            and do not change it, so several banks can share one run.
+        hopfield_dynamic_state: The starting or restored state of each bank.
+        hopfield_dynamic_loader: The training data in a fixed order, read at
+            the end of each full epoch. Pass a separate loader if
+            ``train_loader`` shuffles, because an extra pass would advance its
+            shuffle. ``config["total_epochs"]`` gives the length of the whole
+            run when it is trained in parts (default: the end of this call).
+            The banks do not split in the run's last epoch.
 
     Returns:
         :class:`TrainResult` — pass ``result.opt_state`` and
@@ -831,6 +858,8 @@ def train(
         ``hopfield_hybrid_state``.
         With pruning enabled, a :class:`PruningTrainResult` carries the
         selected adaptive bank and ``hopfield_pruning_state``.
+        With dynamic banks, a :class:`DynamicTrainResult` carries
+        ``hopfield_dynamic_state``.
     """
     _validate_config(config)
     _validate_algorithm(algorithm, structure)
@@ -875,6 +904,14 @@ def train(
             raise ValueError("Choose one Hopfield adaptation policy per training run.")
         bank_policy, bank_state = policy, state
         bank_state_arg, bank_result_type = f"{option}_state", result_type
+    if (hopfield_dynamic is None) != (hopfield_dynamic_state is None):
+        raise ValueError(
+            "hopfield_dynamic and hopfield_dynamic_state must be supplied together."
+        )
+    if hopfield_dynamic is not None and (bank_policy is not None or algorithm != "pc"):
+        raise ValueError(
+            "hopfield_dynamic requires algorithm='pc' and no other Hopfield policy."
+        )
     if bank_policy is not None:
         _validate_hopfield_adaptation(
             structure, algorithm, bank_policy, bank_state, node_buffers, bank_state_arg
@@ -913,15 +950,35 @@ def train(
         node_buffers = jax.device_put(node_buffers, replicated)
         bank_state = jax.device_put(bank_state, replicated)
         hopfield_pruning_state = jax.device_put(hopfield_pruning_state, replicated)
+        hopfield_dynamic_state = jax.device_put(hopfield_dynamic_state, replicated)
     bank_context = {bank_state_arg: bank_state} if bank_state_arg is not None else {}
     prune_epoch = None
     if hopfield_pruning is not None:
         bank_context["hopfield_pruning_state"] = hopfield_pruning_state
         prune_epoch = jax.jit(prune_hopfield_bank, static_argnames=("policy",))
 
-    # The step returns the batch's GraphState only when a callback will read
-    # it; without one the state is dropped inside the step.
-    with_state = iter_callback is not None
+    observer = None
+    if hopfield_dynamic is not None:
+        # Imported here because the observer uses this module's batch helpers.
+        from fabricpc.training.hopfield_dynamic import DynamicObserver
+
+        observer = DynamicObserver(
+            structure,
+            hopfield_dynamic,
+            hopfield_dynamic_state,
+            hopfield_dynamic_loader,
+            start_epoch=start_epoch,
+            total_epochs=config.get(
+                "total_epochs", start_epoch + math.floor(config.get("num_epochs", 0))
+            ),
+            node_buffers=node_buffers,
+        )
+
+    # The step returns the batch's GraphState only when a callback or a bank
+    # will read it; otherwise the state is dropped inside the step.
+    with_state = iter_callback is not None or (
+        observer is not None and observer.needs_settled_state
+    )
     step_fn = _make_step(
         structure,
         optimizer,
@@ -983,6 +1040,8 @@ def train(
         batch_metrics: List[Any] = []
         epoch_sums: Optional[Dict[str, jnp.ndarray]] = None
         batches_run = 0
+        if observer is not None:
+            observer.begin_epoch()
         for batch_idx, batch_data in enumerate(train_loader):
             if batch_idx >= max_batches:
                 break
@@ -1000,6 +1059,8 @@ def train(
                     continue
                 batch = {k: jax.device_put(v, batch_sharding) for k, v in batch.items()}
             batch_key = jax.random.fold_in(epoch_key, batch_idx)
+            if observer is not None:
+                observer.before_step(params, batch, batch_key)
             params, opt_state, metrics, *extras = step_fn(
                 params,
                 opt_state,
@@ -1009,6 +1070,9 @@ def train(
                 bank_state=bank_state,
             )
             state = extras[0] if with_state else None
+            if observer is not None:
+                observer.after_step(state)
+                bank_context["hopfield_dynamic_state"] = dict(observer.states)
             if bank_state_arg is not None:
                 bank_state = extras[-1]
                 bank_context[bank_state_arg] = bank_state
@@ -1090,6 +1154,10 @@ def train(
                 bank_context["hopfield_pruning_state"] = hopfield_pruning_state
             del latents, slots, spawning_batches
 
+        if observer is not None and epoch_offset < full_epochs:
+            observer.end_epoch(params, epoch_idx, epoch_key)
+            bank_context["hopfield_dynamic_state"] = dict(observer.states)
+
         # Epoch boundary: materialize device scalars to floats.
         if not sync_per_batch:
             batch_metrics = [{k: float(v) for k, v in m.items()} for m in batch_metrics]
@@ -1134,6 +1202,8 @@ def train(
     )
     if hopfield_pruning is not None:
         return PruningTrainResult(*result, **bank_context)
+    if observer is not None:
+        return DynamicTrainResult(*result, dict(observer.states))
     if bank_result_type is not None:
         return bank_result_type(*result, bank_state)
     return result

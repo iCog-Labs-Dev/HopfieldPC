@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### New
+- Dynamic Hopfield memory (`HopfieldDynamicConfig`, `train(..., hopfield_dynamic=...)`): a label-free set of prototypes that observes a PC run and prunes, merges, and splits its slots after each epoch. It is off by default and does not change the trained weights. `insert_hopfield_read` places the read node between the encoder and the head at test time. See `docs/hopfield/step9.md`.
+
 ## [0.6.0] - 2026-09-14
 ePC error-parameterized predictive coding (`EPCInference`) arrives as a drop-in solver alongside composable ePC + sPC inference schedules and first-class cyclic graphs (`graph(..., unroll=U)`); start with `docs/user_guides/17_training_with_epc.md`.
 

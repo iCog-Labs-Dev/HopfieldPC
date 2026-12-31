@@ -20,6 +20,15 @@ from .adaptation import (
     update_hopfield_momentum,
 )
 from .diagnostics import attention_entropy
+from .dynamic import (
+    HopfieldDynamicConfig,
+    HopfieldDynamicState,
+    initialize_hopfield_dynamic,
+)
+from .dynamic_read import read_hopfield_dynamic
+from .dynamic_start import start_hopfield_dynamic
+from .dynamic_structure import adapt_hopfield_dynamic
+from .dynamic_update import update_hopfield_dynamic
 from .energy import hopfield_energy
 from .functional import hopfield_retrieve, multi_step_retrieve
 from .pruning import (
@@ -31,6 +40,8 @@ from .pruning import (
 from .spawning import HopfieldSpawningConfig, spawn_hopfield_bank
 
 __all__ = [
+    "HopfieldDynamicConfig",
+    "HopfieldDynamicState",
     "HopfieldEMAConfig",
     "HopfieldEMAState",
     "HopfieldHybridConfig",
@@ -42,9 +53,11 @@ __all__ = [
     "HopfieldPruningConfig",
     "HopfieldPruningState",
     "HopfieldSpawningConfig",
+    "adapt_hopfield_dynamic",
     "attention_entropy",
     "hopfield_energy",
     "hopfield_retrieve",
+    "initialize_hopfield_dynamic",
     "initialize_hopfield_ema",
     "initialize_hopfield_hybrid",
     "initialize_hopfield_kalman",
@@ -53,7 +66,10 @@ __all__ = [
     "multi_step_retrieve",
     "prepare_hopfield_bank",
     "prune_hopfield_bank",
+    "read_hopfield_dynamic",
     "spawn_hopfield_bank",
+    "start_hopfield_dynamic",
+    "update_hopfield_dynamic",
     "update_hopfield_ema",
     "update_hopfield_hybrid",
     "update_hopfield_kalman",
